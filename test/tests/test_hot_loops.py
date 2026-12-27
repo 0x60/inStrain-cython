@@ -306,8 +306,9 @@ def test_get_paired_reads_matches_reference(BTO):
         with pysam.AlignmentFile(bam) as samfile:
             for scaffold in _first_scaffolds(bam, 5):
                 expected = _reference_paired_read_info(samfile, scaffold)
-                actual, _ = inStrain.filter_reads.get_paired_reads(samfile, scaffold)
-                assert actual.keys() == expected.keys()
+                (names, rows), _ = inStrain.filter_reads.get_paired_reads(samfile, scaffold)
+                actual = dict(zip(names.astype(str).tolist(), rows))
+                assert list(actual.keys()) == list(expected.keys())
                 for name, info in expected.items():
                     assert np.array_equal(actual[name], info), name
 

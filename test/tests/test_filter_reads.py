@@ -21,6 +21,14 @@ import tests.test_utils as test_utils
 
 from test_utils import BTO
 
+def _read_names(scaff2reads):
+    """All read names in scaffold -> (names, info)"""
+    return set(p for s, (names, info) in scaff2reads.items() for p in names.astype(str).tolist())
+
+def _as_pair2info(scaff2reads):
+    """scaffold -> (names, info) as scaffold -> read pair -> info, the layout makeFilterReport2 takes"""
+    return {s: dict(zip(names.astype(str).tolist(), info)) for s, (names, info) in scaff2reads.items()}
+
 def test_filter_reads_0(BTO):
     """
     Test basic functionality
@@ -70,7 +78,7 @@ def test_filter_reads_1(BTO):
     s2pair2info, scaff2total = inStrain.deprecated.deprecated_filter_reads.get_paired_reads_multi(BTO.bam1,
                                                                                                   scaffolds,
                                                                                                   ret_total=True)
-    db = inStrain.filter_reads.make_detailed_mapping_info(s2pair2info, version=1)
+    db = pd.DataFrame({'read_pair': [p for s, p2i in s2pair2info.items() for p in p2i]})
 
     # Make sure they get the same base reads
     assert len(db) == len(db2[db2['reads'] == 2])
@@ -89,7 +97,7 @@ def test_filter_reads_1(BTO):
     # Filter version two with only pairs
     kwargs = {}
     pair2info2 = inStrain.filter_reads.paired_read_filter(s2pair2info2, **kwargs)
-    filtered_2 = set(p for s, p2i in pair2info2.items() for p, i in p2i.items())
+    filtered_2 = _read_names(pair2info2)
 
     # Get the reads in a weird way and make sure it works
     filtered_1A = set()
@@ -106,13 +114,13 @@ def test_filter_reads_1(BTO):
     kwargs = {'pairing_filter': 'non_discordant'}
     pair2info2N = inStrain.filter_reads.paired_read_filter(s2pair2info2, **kwargs)
     # filtered_2N = set(p for p, i in pair2info2N.items())
-    filtered_2N = set([p for s, p2i in pair2info2N.items() for p, i in p2i.items()])
+    filtered_2N = _read_names(pair2info2N)
     assert filtered_1 != filtered_2N, [len(filtered_1), len(filtered_2N)]
 
     kwargs = {'pairing_filter': 'all_reads'}
     pair2info2N = inStrain.filter_reads.paired_read_filter(s2pair2info2, **kwargs)
     # filtered_2A = set(p for p, i in pair2info2N.items())
-    filtered_2A = set([p for s, p2i in pair2info2N.items() for p, i in p2i.items()])
+    filtered_2A = _read_names(pair2info2N)
     assert filtered_2N != filtered_2A, [len(filtered_2N), len(filtered_2A)]
     assert filtered_1 != filtered_2A, [len(filtered_1), len(filtered_2A)]
 
@@ -185,14 +193,14 @@ def test_filter_reads_1(BTO):
     assert RR['filtered_priority_reads'].tolist()[0] == 0
 
     # Try out allowing singletons
-    RRs = inStrain.filter_reads.makeFilterReport2(s2pair2info2, scaffold_level_mapping_info=True, **kwargs)
+    RRs = inStrain.filter_reads.makeFilterReport2(_as_pair2info(s2pair2info2), scaffold_level_mapping_info=True, **kwargs)
     for col in ['singletons']:
         assert RRs['unfiltered_' + col].tolist()[0] > 0
     assert RRs['unfiltered_priority_reads'].tolist()[0] == 0
     assert RRs['filtered_priority_reads'].tolist()[0] == 0
 
     # Try out priority_reads
-    RRs = inStrain.filter_reads.makeFilterReport2(s2pair2info2, scaffold_level_mapping_info=True,
+    RRs = inStrain.filter_reads.makeFilterReport2(_as_pair2info(s2pair2info2), scaffold_level_mapping_info=True,
                                                   pairTOinfo=pair2info2, priority_reads_set=priority_reads,
                                                   **kwargs)
     for col in ['singletons']:

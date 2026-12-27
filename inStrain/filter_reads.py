@@ -14,7 +14,6 @@ import numpy as np
 import pandas as pd
 import pysam
 from Bio import SeqIO
-from numba import jit
 from tqdm import tqdm
 
 import inStrain.logUtils
@@ -26,6 +25,12 @@ global v2o
 
 i2o = {'nm':0, 'insert_distance':1, 'mapq':2, 'length':3, 'reads':4, 'start':5, 'stop':6}
 v2o = {'min_read_ani':0, 'max_insert':1, 'min_insert':2, 'min_mapq':3}
+
+# (names, info) of a scaffold without reads (see get_paired_reads). Most scaffolds of a large
+# assembly can have none, so they all share this one, read-only
+NO_READS = (np.array([], dtype=np.bytes_), np.zeros((0, 7), dtype=np.int32))
+NO_READS[0].setflags(write=False)
+NO_READS[1].setflags(write=False)
 
 class Controller():
 
@@ -151,6 +156,9 @@ def load_paired_reads(bam, scaffolds, **kwargs):
         pair2infoF: A filtered dictionary of read name to number of mismatches
         RR: A summary read reaport
         RR_detailed: A detailed read report
+
+    Until the final filter, reads are kept per scaffold as (names, info) arrays rather than one
+    dictionary entry per read; see get_paired_reads
     '''
     # Parse the kwargs
     detailed_report = kwargs.get('detailed_mapping_info', False)
@@ -188,20 +196,28 @@ def load_paired_reads(bam, scaffolds, **kwargs):
 def filter_scaff2pair2info(scaff2pair2info, tallys={}, priority_reads_set=set(), **kwargs):
     '''
     Filter scaff2pair2info and generate a read report
+
+    Args:
+        scaff2pair2info: scaffold -> (names, info), as returned by paired_read_filter
+
+    Returns:
+        scaff2pair2mm: scaffold -> read pair -> number of mismatches, for pairs that pass
+        Rdb: the read report
     '''
     # Set up priority reads
     assert type(kwargs.get('priority_reads', 'none')) != type(set())
     priority_reads = priority_reads_set
     assert type(priority_reads) == type(set()), type(priority_reads)
+    priority_names = _priority_names(priority_reads)
 
     #item2order, to make it easier to read
     i2o = {'nm':0, 'insert_distance':1, 'mapq':2, 'length':3, 'reads':4, 'start':5, 'stop':6}
 
     # Calculate max insert
     max_insert_relative = kwargs.get('max_insert_relative', 3)
-    median_insert = np.median([value[i2o['insert_distance']] for scaff, pair2info \
-                    in scaff2pair2info.items() for pair, value in pair2info.items()\
-                    if value[i2o['reads']] == 2])
+    median_insert = np.median(np.concatenate([np.zeros(0, dtype=np.int64)] +
+                    [info[info[:, i2o['reads']] == 2, i2o['insert_distance']].astype(np.int64)
+                    for names, info in scaff2pair2info.values() if len(names) > 0]))
     max_insert = median_insert * max_insert_relative
 
     # Get filter values
@@ -218,7 +234,7 @@ def filter_scaff2pair2info(scaff2pair2info, tallys={}, priority_reads_set=set(),
     # Make tallys for individual scaffolds
     table = defaultdict(list)
 
-    for scaff, pair2info in scaff2pair2info.items():
+    for scaff, (names, info) in scaff2pair2info.items():
         # Do the tallys
         if scaff not in tallys:
             tallys[scaff] = defaultdict(int)
@@ -229,9 +245,7 @@ def filter_scaff2pair2info(scaff2pair2info, tallys={}, priority_reads_set=set(),
                     "filtered_singletons", "filtered_priority_reads"]:
             tallys[scaff][c] = 0
 
-        scaff2pair2mm[scaff] = {}
-        for pair, info in pair2info.items():
-            update_tallys(tallys, pair, info, values, scaff, scaff2pair2mm, priority_reads)
+        update_tallys(tallys, names, info, values, scaff, scaff2pair2mm, priority_names)
 
         # Make into a table
         table['scaffold'].append(scaff)
@@ -239,15 +253,16 @@ def filter_scaff2pair2info(scaff2pair2info, tallys={}, priority_reads_set=set(),
             table[key].append(value)
 
 
-        if len(pair2info.keys()) > 0:
-            # Do the means
+        if len(names) > 0:
+            # Do the means; on int64 / float64 copies so they are summed exactly as the
+            # per-read lists were
             for i, att in enumerate(['mistmaches', 'insert_distance', 'mapq_score', 'pair_length']):
-                table['mean_' + att].append(np.mean([info[i] for pair, info in pair2info.items()]))
-            table['mean_PID'].append(np.mean([(1 - (float(info[i2o['nm']]) /
-                                                    float(info[i2o['length']]))) for pair, info in pair2info.items()]))
+                table['mean_' + att].append(np.mean(info[:, i].astype(np.int64)))
+            table['mean_PID'].append(np.mean(1 - (info[:, i2o['nm']].astype(np.float64) /
+                                                  info[:, i2o['length']].astype(np.float64))))
 
             # Do a the medians
-            table['median_insert'].append(np.median([info[i2o['insert_distance']] for pair, info in pair2info.items()]))
+            table['median_insert'].append(np.median(info[:, i2o['insert_distance']].astype(np.int64)))
         else:
             for att in ['mistmaches', 'insert_distance', 'mapq_score', 'pair_length']:
                 table['mean_' + att].append(np.nan)
@@ -347,70 +362,82 @@ def filter_scaff2pair2info(scaff2pair2info, tallys={}, priority_reads_set=set(),
 #
 #     return f_results
 
-def update_tallys(tallys, pair, info, values, scaffold, scaff2pair2mm, priority_reads):
+def update_tallys(tallys, names, info, values, scaffold, scaff2pair2mm, priority_names):
     '''
     The meat of filter_scaff2pair2info
+
+    Args:
+        names, info: the read pairs of this scaffold (see get_paired_reads)
+        priority_names: from _priority_names
     '''
-    # Evaluate this pair
-    tallys[scaffold]['pass_pairing_filter'] += 1
-    f_results = evaluate_pair(info, np.zeros(4), values['min_read_ani'], values['min_mapq'], values['min_insert'],
+    # Evaluate the pairs
+    tallys[scaffold]['pass_pairing_filter'] += len(names)
+    if len(names) == 0:
+        scaff2pair2mm[scaffold] = {}
+        return
+    f_results = evaluate_pairs(info, values['min_read_ani'], values['min_mapq'], values['min_insert'],
                               values['max_insert'])
 
-    # Tally the results for what filteres passed
+    # Tally the results for what filteres passed (summed as floats, as 1.6.3 did per pair)
     for name, index in v2o.items():
-         tallys[scaffold]['pass_' + name] += f_results[index]
+        tallys[scaffold]['pass_' + name] += float(f_results[:, index].sum())
 
     # Tally the results for if the whole pair passed
-    if f_results.sum() == 4:
-        tallys[scaffold]['filtered_pairs'] += 1
-        scaff2pair2mm[scaffold][pair] = info[0]
+    passed = f_results.all(axis=1)
+    tallys[scaffold]['filtered_pairs'] += int(passed.sum())
+    tallys[scaffold]['filtered_singletons'] += int((passed & (info[:, i2o['reads']] == 1)).sum())
+    tallys[scaffold]['filtered_priority_reads'] += int((passed & _is_priority(names, priority_names)).sum())
 
-        if info[i2o['reads']] == 1:
-            tallys[scaffold]['filtered_singletons'] += 1
+    # Read pair -> mismatches; values stay numpy int64, as before
+    scaff2pair2mm[scaffold] = dict(zip(names[passed].astype(str).tolist(),
+                                       info[passed, i2o['nm']].astype(np.int64)))
 
-        if pair in priority_reads:
-            tallys[scaffold]['filtered_priority_reads'] += 1
-
-@jit(nopython=True)
-def evaluate_pair(info, f_results, min_read_ani, min_mapq, min_insert, max_insert):
+def evaluate_pairs(info, min_read_ani, min_mapq, min_insert, max_insert):
     '''
-    Return a list of the filters that this pair passes and fails
+    Return which filters each pair passes and fails
 
     Argumnets:
-        info: np array listing info about this pair in the i2o order
-        values: dictionary listing the filters to use when evaluting this pair
+        info: np array of shape (n, 7) listing info about each pair in the i2o order
 
     Returns:
-        f_resilts: np array listing which filters pass (1) and fail (0) in v2o order
+        f_results: bool np array of shape (n, 4) listing which filters pass (True) and fail (False) in v2o order
 
     i2o = {'nm':0, 'insert_distance':1, 'mapq':2, 'length':3, 'reads':4, 'start':5, 'stop':6}
     v2o = {'min_read_ani':0, 'max_insert':1, 'min_insert':2, 'min_mapq':3}
     '''
-    # Initialize results for this pair
-    #f_results = np.zeros(4)
+    f_results = np.zeros((len(info), 4), dtype=bool)
 
     # Handle PID
-    PID = 1 - (float(info[0]) / float(info[3]))
-    if PID > min_read_ani:
-        f_results[0] = 1
+    PID = 1 - (info[:, 0].astype(np.float64) / info[:, 3].astype(np.float64))
+    f_results[:, 0] = PID > min_read_ani
 
     # Handle mapQ
-    if info[2] > min_mapq:
-        f_results[3] = 1
+    f_results[:, 3] = info[:, 2] > min_mapq
 
-    # If this is a pair check insert distance:
-    if ((info[4] == 2) & (info[1] != -1)):
-        if info[1] > min_insert:
-            f_results[2] = 1
-        if info[1] < max_insert:
-            f_results[1] = 1
-
-    # Otherwise give those a pass
-    else:
-        f_results[1] = 1
-        f_results[2] = 1
+    # If this is a pair check insert distance; otherwise give those a pass
+    is_pair = (info[:, 4] == 2) & (info[:, 1] != -1)
+    f_results[:, 2] = ~is_pair | (info[:, 1] > min_insert)
+    f_results[:, 1] = ~is_pair | (info[:, 1] < max_insert)
 
     return f_results
+
+def _priority_names(priority_reads):
+    '''
+    The set of priority reads as a sorted numpy bytes array, to look read name arrays up in
+    '''
+    return np.unique(np.array([r.encode() for r in priority_reads], dtype=np.bytes_))
+
+def _is_priority(names, priority_names):
+    '''
+    Return a bool array of which names are priority reads
+    '''
+    if (len(priority_names) == 0) | (len(names) == 0):
+        return np.zeros(len(names), dtype=bool)
+
+    # Names longer than every priority read are cut short to search, but can't match below
+    index = np.searchsorted(priority_names, names.astype(priority_names.dtype))
+    index[index == len(priority_names)] = 0
+    return priority_names[index] == names
 
 def load_priority_reads(file_loc):
     '''
@@ -458,65 +485,121 @@ def load_priority_reads(file_loc):
 def paired_read_filter(scaff2pair2info, priority_reads_set=set(), tallys=None, **kwargs):
     '''
     Filter scaff2pair2info to keep / remove paired / unpaired reads
+
+    Args:
+        scaff2pair2info: scaffold -> (names, info), as returned by get_paired_reads_multi
+
+    Returns:
+        scaff2pair2infoF: scaffold -> (names, info) of the reads that are kept, in the same order.
+                          These are copies; scaff2pair2info is not changed
     '''
     assert type(kwargs.get('priority_reads', 'none')) != type(set())
     priority_reads = priority_reads_set
     pairing_filter = kwargs.get('pairing_filter', 'paired_only')
-    scaff2pair2infoF = {}
-    pair2scaffold = {}
+    scaff2keep = {}
+    scaff2priority = {}
     assert type(priority_reads) == type(set()), type(priority_reads)
+    priority_names = _priority_names(priority_reads)
 
-    for scaff, p2i in scaff2pair2info.items():
+    for scaff, (names, info) in scaff2pair2info.items():
         # Initilize this scaffold
-        scaff2pair2infoF[scaff] = {}
         if tallys is not None:
             tallys[scaff] = defaultdict(int)
             for v in ['unfiltered_reads', 'unfiltered_pairs', 'unfiltered_singletons',
                       'unfiltered_priority_reads']:
                 tallys[scaff][v] = 0
+        if len(names) == 0:
+            continue
+        is_priority = _is_priority(names, priority_names)
 
-        for p, i in p2i.items():
-            # Update tallys; info[4] = number of reads
-            if tallys is not None:
-                tallys[scaff]['unfiltered_reads'] += i[4]
-                if i[4] == 2:
-                    tallys[scaff]['unfiltered_pairs'] += 1
-                if i[4] == 1:
-                    tallys[scaff]['unfiltered_singletons'] += 1
-                if p in priority_reads:
-                    tallys[scaff]['unfiltered_priority_reads'] += 1
+        # Update tallys; info[4] = number of reads
+        if tallys is not None:
+            tallys[scaff]['unfiltered_reads'] = int(info[:, 4].sum())
+            tallys[scaff]['unfiltered_pairs'] = int((info[:, 4] == 2).sum())
+            tallys[scaff]['unfiltered_singletons'] = int((info[:, 4] == 1).sum())
+            tallys[scaff]['unfiltered_priority_reads'] = int(is_priority.sum())
 
-            # Determine if it's going to make it into the final set
-            if pairing_filter == 'paired_only':
-                if ((i[4] == 2) | (p in priority_reads)):
-                    scaff2pair2infoF[scaff][p] = i
+        # Determine if it's going to make it into the final set
+        if pairing_filter == 'paired_only':
+            scaff2keep[scaff] = (info[:, 4] == 2) | is_priority
 
-            elif pairing_filter == 'non_discordant':
+        # These only differ for reads on more than one scaffold; see below
+        else:
+            if pairing_filter not in ['non_discordant', 'all_reads']:
+                logging.error("Do not know paired read filter \"{0}\"; crashing now".format(pairing_filter))
+                raise Exception
+            scaff2keep[scaff] = np.ones(len(names), dtype=bool)
+            scaff2priority[scaff] = is_priority
+
+    # Walk the reads on more than one scaffold in scaffold order, as 1.6.3 walked every read
+    pair2scaffold = {}
+    merged = {}
+    if pairing_filter in ['non_discordant', 'all_reads']:
+        for scaff, row in _reads_on_several_scaffolds(scaff2pair2info):
+            p = scaff2pair2info[scaff][0][row]
+
+            if pairing_filter == 'non_discordant':
                 # Add it if it's not already in there
-                if ((p not in pair2scaffold) | (p in priority_reads)):
-                    scaff2pair2infoF[scaff][p] = i
-                    pair2scaffold[p] = scaff
+                if ((p not in pair2scaffold) | scaff2priority[scaff][row]):
+                    pair2scaffold[p] = (scaff, row)
 
                 # If it is already in there, that means its concordant, so delete it
                 else:
-                    del scaff2pair2infoF[pair2scaffold[p]][p]
+                    first_scaff, first_row = pair2scaffold[p]
+                    if not scaff2keep[first_scaff][first_row]:
+                        # 1.6.3 failed here, deleting a read it had already deleted
+                        raise KeyError(p.decode())
+                    scaff2keep[first_scaff][first_row] = False
+                    scaff2keep[scaff][row] = False
 
             elif pairing_filter == 'all_reads':
                 if p in pair2scaffold:
                     # Average the pairs
-                    mi = _merge_info(i, scaff2pair2infoF[pair2scaffold[p]][p])
-                    scaff2pair2infoF[scaff][p] = mi
-                    scaff2pair2infoF[pair2scaffold[p]][p] = mi
+                    first = pair2scaffold[p]
+                    mi = _merge_info(scaff2pair2info[scaff][1][row],
+                                     merged.get(first, scaff2pair2info[first[0]][1][first[1]]))
+                    merged[(scaff, row)] = mi
+                    merged[first] = mi
 
                 else:
-                    pair2scaffold[p] = scaff
-                    scaff2pair2infoF[scaff][p] = i
+                    pair2scaffold[p] = (scaff, row)
 
-            else:
-                logging.error("Do not know paired read filter \"{0}\"; crashing now".format(pairing_filter))
-                raise Exception
+    scaff2pair2infoF = {}
+    for scaff, (names, info) in scaff2pair2info.items():
+        keep = scaff2keep.get(scaff)
+        if (keep is None) or (not keep.any()):
+            scaff2pair2infoF[scaff] = NO_READS
+        else:
+            scaff2pair2infoF[scaff] = (names[keep], info[keep])
+
+    # all_reads keeps every read, so rows line up with scaff2pair2info
+    for (scaff, row), mi in merged.items():
+        scaff2pair2infoF[scaff][1][row] = mi
 
     return scaff2pair2infoF
+
+def _reads_on_several_scaffolds(scaff2pair2info):
+    '''
+    Find the reads whose name is on more than one scaffold
+
+    Returns:
+        A list of (scaffold, row) for those reads, in scaffold order and then row order
+    '''
+    scaffs = [s for s, (names, info) in scaff2pair2info.items() if len(names) > 0]
+    if len(scaffs) == 0:
+        return []
+    sizes = np.array([len(scaff2pair2info[s][0]) for s in scaffs])
+    all_names = np.concatenate([scaff2pair2info[s][0] for s in scaffs])
+    _, inverse, counts = np.unique(all_names, return_inverse=True, return_counts=True)
+    del all_names
+
+    # Row in all_names -> scaffold, row
+    rows = np.flatnonzero(counts[inverse] > 1)
+    ends = np.cumsum(sizes)
+    scaff_index = np.searchsorted(ends, rows, side='right')
+    rows = rows - (ends - sizes)[scaff_index]
+
+    return [(scaffs[s], r) for s, r in zip(scaff_index.tolist(), rows.tolist())]
 
 def _merge_info(i1, i2):
     #{'nm':0, 'insert_distance':1, 'mapq':2, 'length':3, 'reads':4, 'start':5, 'stop':6}
@@ -528,31 +611,24 @@ def _merge_info(i1, i2):
             -1,
             -1], dtype="int64")
 
-def make_detailed_mapping_info(scaff2pair2info, pairTOinfo=None, version=2):
+def make_detailed_mapping_info(scaff2pair2info):
     '''
-    Make a detailed pandas dataframe from pair2info
+    Make a detailed pandas dataframe from scaff2pair2info (scaffold -> (names, info))
     '''
-    if pairTOinfo is None:
-        pairTOinfo = dict()
-    if version == 2:
-        i2o = {'mm':0, 'insert_dist':1, 'mapq':2, 'length':3, 'reads':4,
-                'start':5, 'stop':6}
-    elif version == 1:
-        i2o = {'mm':0, 'insert_dist':1, 'mapq':2, 'length':3,}
+    i2o = {'mm':0, 'insert_dist':1, 'mapq':2, 'length':3, 'reads':4,
+            'start':5, 'stop':6}
 
-    keepers = pairTOinfo.keys()
-    report_keepers =  (len(keepers) > 0)
+    reads = [(scaff, names, info) for scaff, (names, info) in scaff2pair2info.items() if len(names) > 0]
+    if len(reads) == 0:
+        return pd.DataFrame(defaultdict(list))
 
-    table = defaultdict(list)
-    for scaff, pair2info in scaff2pair2info.items():
-        for pair, array in pair2info.items():
-            table['read_pair'].append(pair)
-            table['scaffold'].append(scaff)
-            if report_keepers:
-                table['pass_filters'].append(pair in keepers)
-
-            for item, location in i2o.items():
-                table[item].append(array[location])
+    table = {}
+    table['read_pair'] = np.concatenate([names for scaff, names, info in reads]).astype(str).astype(object)
+    table['scaffold'] = np.repeat(np.array([scaff for scaff, names, info in reads], dtype=object),
+                                  [len(names) for scaff, names, info in reads])
+    infos = np.concatenate([info for scaff, names, info in reads]).astype(np.int64)
+    for item, location in i2o.items():
+        table[item] = infos[:, location]
 
     return pd.DataFrame(table)
 
@@ -729,7 +805,7 @@ def _evaluate_pair2(value, max_insert=1000000, min_read_ani=-1, min_insert=-1,
 
 def get_paired_reads_multi(bam, scaffolds, **kwargs):
     '''
-    Returns scaffold 2 read 2 info
+    Returns scaffold 2 (names, info); see get_paired_reads
 
     Modified version of (get_paired_reads_multi2)2
     '''
@@ -777,9 +853,7 @@ def get_paired_reads_multi(bam, scaffolds, **kwargs):
             results, log = result_group
             for s, pair2info in results:
                 if pair2info != False:
-                    allPair2info[s] = {}
-                    for k, v in pair2info.items():
-                        allPair2info[s][k] = v
+                    allPair2info[s] = pair2info if len(pair2info[0]) > 0 else NO_READS
                 #dicts.append(result)
             logging.debug(log)
 
@@ -804,9 +878,7 @@ def get_paired_reads_multi(bam, scaffolds, **kwargs):
             results, log = result_group
             for s, pair2info in results:
                 if pair2info != False:
-                    allPair2info[s] = {}
-                    for k, v in pair2info.items():
-                        allPair2info[s][k] = v
+                    allPair2info[s] = pair2info if len(pair2info[0]) > 0 else NO_READS
                 #dicts.append(result)
             logging.debug(log)
 
@@ -876,8 +948,13 @@ def get_paired_reads(samfile, scaff):
     Rhis gets all reads and lets you filter out pairs (or not) later.
 
     Returns:
-        pair2info: dictionary of read pair -> (mismatches, insert distance (-1 if number of reads is not 2), mapq score (highest), combined length, number of reads,
+        (names, info):
+            names: numpy bytes array of read pair names, in the order they were first seen
+            info: int32 numpy array with one row per read pair, in i2o order: (mismatches, insert distance (-1 if number of reads is not 2), mapq score (highest), combined length, number of reads,
                                                 reference_position_0, reference_position_1 (only used for small things))
+
+        This takes far less memory, and pickles far faster, than a dictionary of one array per read.
+        int32 holds any .bam position.
     '''
     log_message = inStrain.logUtils.get_worker_log('GetPairedReads', scaff, 'start')
 
@@ -885,14 +962,15 @@ def get_paired_reads(samfile, scaff):
     i2o = {'nm':0, 'insert_distance':1, 'mapq':2, 'length':3, 'reads':4, 'start':5, 'stop':6}
 
     # Initialize
-    pair2info = {} # Information on pairs
+    pair2row = {} # Read pair -> row of info
+    rows = [] # Information on pairs
 
     try:
         iter = samfile.fetch(scaff)
     except ValueError:
         t = time.strftime('%m-%d %H:%M')
         log_message = "\n{1} DEBUG FAILURE FilterReads {0} is not in .bam file\n".format(scaff, t)
-        return {}, log_message
+        return NO_READS, log_message
 
     for read in iter:
         # get_blocks() gives the same first / last aligned position as get_reference_positions()
@@ -904,46 +982,55 @@ def get_paired_reads(samfile, scaff):
             continue
         first_pos = blocks[0][0]
         last_pos = blocks[-1][1] - 1
+        name = read.query_name
 
         # Add a read the first time you see it
-        if read.query_name not in pair2info:
-            pair2info[read.query_name] = np.array([read.get_tag('NM'),
-                                            -1,
-                                            read.mapping_quality,
-                                            read.infer_query_length(),
-                                            1,
-                                            first_pos,
-                                            last_pos], dtype="int64")
+        if name not in pair2row:
+            pair2row[name] = len(rows)
+            rows.append([read.get_tag('NM'),
+                         -1,
+                         read.mapping_quality,
+                         read.infer_query_length(),
+                         1,
+                         first_pos,
+                         last_pos])
 
         # If we've seen this read's pair before
-        elif read.query_name in pair2info:
+        else:
+            info = rows[pair2row[name]]
+
             # Adjust the number of mismatches
-            pair2info[read.query_name][i2o['nm']] = int(pair2info[read.query_name][i2o['nm']]) + int(read.get_tag('NM'))
+            info[i2o['nm']] = int(info[i2o['nm']]) + int(read.get_tag('NM'))
 
             # Adjust the number of reads
-            pair2info[read.query_name][i2o['reads']] += 1
+            info[i2o['reads']] += 1
 
             # Adjust the combined length
-            pair2info[read.query_name][i2o['length']] += read.infer_query_length()
+            info[i2o['length']] += read.infer_query_length()
 
             # Adjust the mapQ
-            pair2info[read.query_name][i2o['mapq']] = max(pair2info[read.query_name][i2o['mapq']], read.mapping_quality)
+            info[i2o['mapq']] = max(info[i2o['mapq']], read.mapping_quality)
 
             # If the number of reads is 2, calculate insert size
-            if pair2info[read.query_name][i2o['reads']] == 2:
-                if last_pos > pair2info[read.query_name][i2o['start']]:
-                    pair2info[read.query_name][i2o['insert_distance']] = last_pos - pair2info[read.query_name][i2o['start']]
+            if info[i2o['reads']] == 2:
+                if last_pos > info[i2o['start']]:
+                    info[i2o['insert_distance']] = last_pos - info[i2o['start']]
                 else:
-                    pair2info[read.query_name][i2o['insert_distance']] = pair2info[read.query_name][i2o['stop']] - first_pos
+                    info[i2o['insert_distance']] = info[i2o['stop']] - first_pos
 
             # Otherwise get rid of insert distance
             else:
-                pair2info[read.query_name][i2o['insert_distance']] = -1
+                info[i2o['insert_distance']] = -1
 
             # Get rid of start and stop; not needed anymore
-            pair2info[read.query_name][i2o['start']] = 0
-            pair2info[read.query_name][i2o['stop']] = 0
+            info[i2o['start']] = 0
+            info[i2o['stop']] = 0
+
+    names = np.array(list(pair2row.keys()), dtype=np.bytes_)
+    del pair2row
+    info = np.array(rows, dtype=np.int32).reshape(-1, 7)
+    del rows
 
     log_message += inStrain.logUtils.get_worker_log('GetPairedReads', scaff, 'end')
 
-    return pair2info, log_message
+    return (names, info), log_message
