@@ -253,27 +253,3 @@ def _update_r2(ld_result, r2_table, mm, scaffold, window=False):
 
     return r2_table
 
-def update_linked_reads(read_to_snvs, pileupcolumn, MMcounts, position,
-                        bases, R2M, min_freq=0.05, scaffold=False):
-    '''
-    Find and update linked reads
-
-    try:
-        table[R2M[pileupread.alignment.query_name]]\
-        [P2C[pileupread.alignment.query_sequence[pileupread.query_position]]] += 1
-    '''
-
-    position = str(position)
-    is_dict = type(R2M) == type({})
-
-    # Get reads to snvs (bulk accessors; see get_base_counts_mm)
-    for read_name, val in zip(pileupcolumn.get_query_names(), pileupcolumn.get_query_sequences()):
-        if val == '' or read_name not in R2M: # deletion, reference skip, or filtered read
-            continue
-        mm = R2M[read_name] if is_dict else 0
-
-        # Reverse-strand bases come back lower-case
-        val = val.upper()
-        if val in bases:
-            # this read is of a variant position
-            read_to_snvs[mm][read_name].append(position + ":" + val)

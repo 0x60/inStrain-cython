@@ -1,8 +1,26 @@
 #!/usr/bin/env python
 
-from setuptools import setup, find_packages
+import os
+
+import numpy as np
+import pysam
+from Cython.Build import cythonize
+from setuptools import Extension, setup, find_packages
 
 from inStrain._version import __version__
+
+# Static libraries numpy ships for C use of numpy.random (Generator-compatible multinomial draws)
+NUMPY_RANDOM_LIBS = [os.path.join(os.path.dirname(np.random.__file__), 'lib'),
+                     os.path.join(np.get_include(), '..', 'lib')]
+
+pileup_kernel = Extension(
+    'inStrain.profile._pileup',
+    sources=['inStrain/profile/_pileup.pyx'],
+    include_dirs=pysam.get_include() + [np.get_include()],
+    define_macros=pysam.get_defines(),
+    library_dirs=NUMPY_RANDOM_LIBS,
+    libraries=['npyrandom', 'npymath'],
+)
 
 setup(name='inStrain',
       version=__version__,
@@ -14,6 +32,7 @@ setup(name='inStrain',
       package_data={'inStrain': ['helper_files/NullModel.txt']},
       #packages=['inStrain'],
       packages=find_packages(),
+      ext_modules=cythonize([pileup_kernel]),
       scripts=['bin/inStrain'],
       python_requires='>=3.4.0',
       install_requires=[
