@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 from Bio import SeqIO
+from Bio.Seq import Seq
 import concurrent.futures
 from concurrent import futures
 from inStrain import SNVprofile
@@ -347,41 +348,55 @@ def profile_genes_from_profile(scaffold, gdb, covT, clonT, Ldb, gene2sequence):
 
     return results
 
+def _gene_bounds(gdb, positions):
+    '''
+    For each gene, the [lo, hi) range of the sorted array positions that falls in [start, end]
+
+    Same selection as Series.loc[start:end] on a sorted index, without a pandas lookup per gene
+    '''
+    starts = gdb['start'].astype(int).to_numpy()
+    ends = gdb['end'].astype(int).to_numpy()
+    lo = np.searchsorted(positions, starts, side='left')
+    hi = np.maximum(np.searchsorted(positions, ends, side='right'), lo)
+    return lo, hi
+
+def _gene_lengths(gdb):
+    return ((gdb['end'] - gdb['start']).abs() + 1).tolist()
+
 def calc_gene_coverage(gdb, covT):
     '''
     Gene-level and mm-level coverage
     '''
     table = defaultdict(list)
+    genes = gdb['gene'].tolist()
+    gene_lengths = _gene_lengths(gdb)
 
     for mm, cov in iterate_covT_mms(covT):
         if len(cov) == 0:
             continue
 
-        for i, row in gdb.iterrows():
-            gcov = cov.loc[int(row['start']):int(row['end'])]
-            gLen = abs(row['end'] - row['start']) + 1
-
-            table['gene'].append(row['gene'])
-            table['coverage'].append(gcov.sum() / gLen)
-            table['breadth'].append(len(gcov) / gLen)
+        values = cov.to_numpy()
+        lo, hi = _gene_bounds(gdb, cov.index.to_numpy())
+        for gene, gLen, l, h in zip(genes, gene_lengths, lo, hi):
+            table['gene'].append(gene)
+            table['coverage'].append(values[l:h].sum() / gLen)
+            table['breadth'].append((h - l) / gLen)
             table['mm'].append(mm)
 
     return pd.DataFrame(table)
 
 def iterate_clonT_mms(clonT):
-    p2c = {}
+    '''
+    Yield (mm, positional clonality); each position takes its value from the highest mm level <= mm
+    '''
+    combined = None
     mms = sorted([int(mm) for mm in list(clonT.keys())])
     for mm in mms:
-        for pos, val in clonT[mm].items():
-            p2c[pos] = val
+        current = clonT[mm].astype('float64')
+        combined = current if combined is None else pd.concat([combined, current])
+        combined = combined[~combined.index.duplicated(keep='last')].sort_index()
 
-        inds = []
-        vals = []
-        for ind in sorted(p2c.keys()):
-            inds.append(ind)
-            vals.append(p2c[ind])
-
-        yield mm, pd.Series(data = vals, index = np.array(inds).astype('int'), dtype='float64')
+        yield mm, pd.Series(data=combined.to_numpy(), index=combined.index.to_numpy().astype('int'), dtype='float64')
 
 def iterate_covT_mms(clonT):
     counts = pd.Series(dtype='float64')
@@ -396,25 +411,20 @@ def calc_gene_clonality(gdb, clonT):
     Gene-level and mm-level clonality
     '''
     table = defaultdict(list)
+    genes = gdb['gene'].tolist()
+    gene_lengths = _gene_lengths(gdb)
 
     for mm, cov in iterate_clonT_mms(clonT):
         if len(cov) == 0:
             continue
 
-        for i, row in gdb.iterrows():
-            gcov = cov.loc[int(row['start']):int(row['end'])]
-            gLen = abs(row['end'] - row['start']) + 1
-
-            table['gene'].append(row['gene'])
-
-            try:
-                microdiversity = 1 - gcov.mean()
-            except :
-                microdiversity = np.nan
-
-            #table['clonality'].append(gcov.mean())
+        values = cov.to_numpy()
+        lo, hi = _gene_bounds(gdb, cov.index.to_numpy())
+        for gene, gLen, l, h in zip(genes, gene_lengths, lo, hi):
+            table['gene'].append(gene)
+            microdiversity = 1 - (values[l:h].sum() / (h - l)) if h > l else np.nan
             table['nucl_diversity'].append(microdiversity)
-            table['breadth_minCov'].append(len(gcov) / gLen)
+            table['breadth_minCov'].append((h - l) / gLen)
             table['mm'].append(mm)
 
     return pd.DataFrame(table)
@@ -555,30 +565,37 @@ def calc_gene_snp_counts(gdb, ldb, sdb, gene2sequence, scaffold=None):
 
     log_message += "\nSpecialPoint_genes {0} PID {1} SNP_counts_geneCalc start {2}".format(scaffold, pid, time.time())
     table = defaultdict(list)
+    genes = gdb['gene'].tolist()
+    gene_lengths = _gene_lengths(gdb)
     for mm in sorted(xdb['mm'].unique()):
-        # Filter to this mm level and set up for quick indexing
-        fdb = xdb[xdb['mm'] <= mm].sort_values('mm').drop_duplicates(subset=['scaffold', 'position'], keep='last').sort_values('position').set_index('position')
+        # Filter to this mm level, one row per position
+        fdb = xdb[xdb['mm'] <= mm].sort_values('mm').drop_duplicates(subset=['scaffold', 'position'], keep='last').sort_values('position')
+        lo, hi = _gene_bounds(gdb, fdb['position'].to_numpy())
 
-        for i, row in gdb.iterrows():
-            # Calculate gene length
-            gLen = abs(row['end'] - row['start']) + 1
+        # Prefix sums of site flags, so each gene's count is one subtraction
+        # (SNS = 1 allele; SNV = 2 alleles)
+        type_masks = {'SNS': (fdb['allele_count'] == 1).to_numpy(), 'SNV': (fdb['allele_count'] == 2).to_numpy()}
+        prefix = {}
+        for name, is_type in type_masks.items():
+            prefix[name] = _prefix_counts(is_type)
+            for snp_type in ['N', 'S']:
+                prefix[(name, snp_type)] = _prefix_counts(is_type & (fdb['mutation_type'] == snp_type).to_numpy())
 
-            # Subset to this gene
-            db = fdb.loc[int(row['start']):int(row['end'])]
+        for g, (gene, gLen) in enumerate(zip(genes, gene_lengths)):
+            l, h = lo[g], hi[g]
 
             # Report summary stuff
             table['mm'].append(mm)
-            table['gene'].append(row['gene'])
+            table['gene'].append(gene)
             table['gene_length'].append(gLen)
-            table['divergent_site_count'].append(len(db))
+            table['divergent_site_count'].append(int(h - l))
 
-            # Report type counts
-            for allele_count, name in zip([1, 2], ['SNS', 'SNV']):
-                table['{0}_count'.format(name)].append(len(db[db['allele_count'] == allele_count]))
+            for name in ['SNS', 'SNV']:
+                table['{0}_count'.format(name)].append(int(prefix[name][h] - prefix[name][l]))
 
                 for snp_type in ['N', 'S']:
-                    table["{0}_{1}_count".format(name, snp_type)].append(
-                    len(db[(db['allele_count'] == allele_count) & (db['mutation_type'] == snp_type)]))
+                    p = prefix[(name, snp_type)]
+                    table["{0}_{1}_count".format(name, snp_type)].append(int(p[h] - p[l]))
 
     GGdb = pd.DataFrame(table).merge(SiteDb, on='gene', how='left').reset_index(drop=True)
     log_message += "\nSpecialPoint_genes {0} PID {1} SNP_counts_geneCalc end {2}".format(scaffold, pid, time.time())
@@ -594,6 +611,9 @@ def calc_gene_snp_counts(gdb, ldb, sdb, gene2sequence, scaffold=None):
     #                     zip(GGdb['divergent_site_count'], GGdb['gene_length'])]
 
     return GGdb, log_message
+
+def _prefix_counts(mask):
+    return np.concatenate([[0], np.cumsum(mask)])
 
 def Characterize_SNPs_wrapper(Ldb, gdb, gene2sequence):
     '''
@@ -646,63 +666,71 @@ def characterize_SNPs(gdb, Sdb, gene2sequence):
     RELIES ON HAVING gene2sequence AS A GLOBAL (needed for multiprocessing speed)
     '''
     table = defaultdict(list)
+    starts = gdb['start'].to_numpy()
+    ends = gdb['end'].to_numpy()
+    genes = gdb['gene'].tolist()
+    directions = gdb['direction'].tolist()
+
     for i, row in Sdb.iterrows():
-        db = gdb[(gdb['start'] <= row['position']) & (gdb['end'] >= row['position'])]
-        if len(db) == 0:
+        hits = np.flatnonzero((starts <= row['position']) & (ends >= row['position']))
+        if len(hits) == 0:
             table['position'].append(row['position'])
             table['mutation_type'].append('I')
             table['mutation'].append('')
             table['gene'].append('')
-        elif len(db) > 1:
+        elif len(hits) > 1:
             table['position'].append(row['position'])
             table['mutation_type'].append('M')
             table['mutation'].append('')
-            table['gene'].append(','.join(db['gene'].tolist()))
+            table['gene'].append(','.join(genes[h] for h in hits))
         else:
-            # Get the original sequence
-            original_sequence = gene2sequence[db ['gene'].tolist()[0]]
-            if db['direction'].tolist()[0] == '-1':
-                original_sequence = original_sequence.reverse_complement()
-
-            # Make the new sequence
-            snp_start = row['position'] - db['start'].tolist()[0]
-            new_sequence = original_sequence.tomutable()
-            try:
-                new_sequence[snp_start] = row['con_base']
-            except:
-                print(f'ERROR!! {row} {db["gene"].tolist()[0]} {len(new_sequence)}\n{new_sequence}\n{db}')
-
-            if new_sequence[snp_start] == original_sequence[snp_start]:
-                new_sequence[snp_start] = row['var_base']
-            new_sequence = new_sequence.toseq()
-
-            # Translate
-            if db['direction'].tolist()[0] == '-1':
-                old_aa_sequence = original_sequence.reverse_complement().translate()
-                new_aa_sequence = new_sequence.reverse_complement().translate()
-            else:
-                old_aa_sequence = original_sequence.translate()
-                new_aa_sequence = new_sequence.translate()
-
-            # old_aa_sequence = original_sequence.translate()
-            # new_aa_sequence = new_sequence.translate()
-
-            # Find mutation
-            mut_type = 'S'
-            mut = 'S:' + str(snp_start)
-            for aa in range(0, len(old_aa_sequence)):
-                if new_aa_sequence[aa] != old_aa_sequence[aa]:
-                    mut_type = 'N'
-                    mut = 'N:' + str(old_aa_sequence[aa]) + str(snp_start) + str(new_aa_sequence[aa])
-                    break
+            h = hits[0]
+            snp_start = row['position'] - starts[h]
+            mut_type, mut = _codon_mutation(gene2sequence[genes[h]], directions[h] == '-1', snp_start,
+                                            row['con_base'], row['var_base'], row, genes[h])
 
             # Store
             table['position'].append(row['position'])
             table['mutation_type'].append(mut_type)
             table['mutation'].append(mut)
-            table['gene'].append(db['gene'].tolist()[0])
+            table['gene'].append(genes[h])
 
     return pd.DataFrame(table)
+
+def _codon_mutation(gene_sequence, reverse, snp_start, con_base, var_base, row, gene):
+    '''
+    Return (mutation_type, mutation) for a SNP snp_start bases from the gene's genomic start
+
+    Only the affected codon is translated; this gives the same result as translating the whole
+    original and mutated gene, as long as the gene is translated codon by codon (partial
+    trailing codons are ignored, as Biopython does)
+    '''
+    # Pick the alternate base in genomic orientation, as if mutating the forward-strand sequence
+    genomic = gene_sequence.reverse_complement() if reverse else gene_sequence
+    if snp_start >= len(genomic):
+        print(f'ERROR!! {row} {gene} {len(genomic)}\n{genomic}')
+        raise IndexError(f"SNP at offset {snp_start} is outside gene {gene} of length {len(genomic)}")
+    new_base = con_base if con_base != genomic[snp_start] else var_base
+
+    # Move to gene orientation
+    if reverse:
+        offset = len(gene_sequence) - 1 - snp_start
+        new_base = str(Seq(new_base).complement())
+    else:
+        offset = snp_start
+
+    codon_start = (offset // 3) * 3
+    if codon_start + 3 > len(gene_sequence):
+        return 'S', 'S:' + str(snp_start)
+
+    old_codon = str(gene_sequence[codon_start:codon_start + 3])
+    new_codon = old_codon[:offset - codon_start] + new_base + old_codon[offset - codon_start + 1:]
+    old_aa = str(Seq(old_codon).translate())
+    new_aa = str(Seq(new_codon).translate())
+
+    if old_aa != new_aa:
+        return 'N', 'N:' + old_aa + str(snp_start) + new_aa
+    return 'S', 'S:' + str(snp_start)
 
 def iterate_commands(scaffolds_to_profile, Gdb, kwargs):
     '''
