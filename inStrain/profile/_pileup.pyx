@@ -24,7 +24,7 @@ from libc.stdlib cimport malloc, realloc, free
 from libc.string cimport memset, strlen
 from libc.math cimport NAN
 
-from pysam.libchtslib cimport (bam1_t, bam_pileup1_t, bam_pileup_cd, bam_mplp_t,
+from pysam.libchtslib cimport (bam1_t, bam_pileup1_t, bam_mplp_t,
                                bam_get_qname, bam_get_seq, bam_get_qual, bam_seqi)
 from pysam.libcalignmentfile cimport IteratorColumnRegion
 from numpy.random cimport bitgen_t
@@ -48,7 +48,15 @@ cdef enum:
 # Per-read mismatch level, assigned when a read enters the pileup
 # ---------------------------------------------------------------------------------------------
 
-ctypedef int (*plp_constructor_f)(void *data, const bam1_t *b, bam_pileup_cd *cd) noexcept
+# Declared here rather than cimported: pysam < 0.23 declares it as a named union, which doesn't
+# match htslib's typedef of an anonymous union and fails to compile
+cdef extern from "htslib/sam.h":
+    ctypedef union pileup_cd "bam_pileup_cd":
+        void *p
+        int64_t i
+        double f
+
+ctypedef int (*plp_constructor_f)(void *data, const bam1_t *b, pileup_cd *cd) noexcept
 ctypedef void (*mplp_set_constructor_f)(bam_mplp_t iter, plp_constructor_f func) noexcept
 
 # bam_mplp_constructor is the only htslib function needed that isn't a header macro. Resolve it
@@ -96,7 +104,7 @@ cdef class _ReadLevels:
 # duration of one process_bam_sites() call (profiling is single-threaded per process)
 cdef _ReadLevels _active_levels = None
 
-cdef int _assign_level(void *data, const bam1_t *b, bam_pileup_cd *cd) noexcept with gil:
+cdef int _assign_level(void *data, const bam1_t *b, pileup_cd *cd) noexcept with gil:
     if _active_levels is None:
         cd.i = -1
         return 0
