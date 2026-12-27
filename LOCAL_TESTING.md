@@ -98,7 +98,7 @@ PYTHONPATH=tests python -m pytest -p no:cacheprovider -q -rfEs tests
 cd .. && git checkout -- test/test_data   # the tests rewrite a few files in test_data; discard them
 ```
 
-Expected in the environment above: `23 failed, 251 passed, 1 skipped`.
+Expected in the environment above: `23 failed, 256 passed, 1 skipped`.
 
 The 23 failures are upstream 1.6.3's own. Upstream 1.6.3 fails exactly these 23 in the same
 environment; it's too old for pandas 2 / numpy 1.24, and the 3 `quick_profile` tests need
@@ -130,6 +130,8 @@ Anything else failing is a regression. Tests specific to this branch, which shou
   read dictionary does, in Python and in the kernel.
 - `tests/test_profile_streaming.py` checks that `-p 1` and `-p 3` give identical tables, row
   order included.
+- `tests/test_coverage_table.py` checks the cumulative coverage and clonality in
+  `make_coverage_table` against a verbatim copy of the 1.6.3 function, exact to the last bit.
 
 `test_profile_17` was changed to stop counting the runtime report's "Longest running unit"
 lines, which name whichever unit happened to be slowest and made it fail at random.

@@ -413,18 +413,21 @@ def make_coverage_table(covT, clonT, clonTR, lengt, scaff, SNPTable, null_model,
         Wdb: windows to process over (NOT YET SUPPORTED)
     '''
     table = defaultdict(list)
+    cumulative_clons = CumulativeClons(clonT)
+    cumulative_Rclons = CumulativeClons(clonTR)
+    # Coverage from reads with <= mm mismatches, added up one level at a time. This is what
+    # mm_counts_to_counts_shrunk(covT, mm, fill_zeros=lengt) gives; counts add up exactly as floats
+    cumulative_covs = np.zeros(int(lengt), dtype=np.float64)
     for mm in sorted(list(covT.keys())):
 
-        covs = mm_counts_to_counts_shrunk(covT, mm, fill_zeros=int(lengt))
-
-        if len(covs) == 0:
-            covs = pd.Series([0]*lengt)
+        cumulative_covs[np.asarray(covT[mm].index, dtype=np.int64)] += covT[mm].values
+        covs = pd.Series(cumulative_covs.copy(), index=np.arange(int(lengt)))
 
         nonzeros = np.count_nonzero(covs)
 
         # Get clonalities
-        clons = get_basewise_clons(clonT, mm)
-        Rclons = get_basewise_clons(clonTR, mm)
+        clons = cumulative_clons.upto(mm)
+        Rclons = cumulative_Rclons.upto(mm)
 
         counted_bases = len(clons)
         rarefied_bases = len(Rclons)
@@ -523,6 +526,48 @@ def get_basewise_clons(clonT, MM, fill_zeros=False):
         counts = counts.append(pd.Series(np.zeros(fill_zeros - len(counts))))
 
     return counts
+
+class CumulativeClons:
+    '''
+    Gives get_basewise_clons(clonT, MM) for increasing MM, without starting over each time
+
+    get_basewise_clons rebuilds a dict from every level <= MM, so calling it for each mm
+    costs (number of levels)^2 dict passes over the scaffold. This keeps the merged values
+    and moves on to the next levels only. The values come out in the order
+    get_basewise_clons gives (by first appearance, lowest mm first, each level in index
+    order), as float64, so np.mean over them gives exactly the same result.
+    '''
+    def __init__(self, clonT):
+        self.levels = sorted(clonT.items(), key=lambda item: int(item[0]))
+        size = max((int(s.index.max()) + 1 for _, s in self.levels if len(s) > 0), default=0)
+        self.seen = np.zeros(size, dtype=bool)
+        self.values = np.empty(size, dtype=np.float64)
+        self.order = [] # Positions first seen at each level taken in so far
+        self.next_level = 0
+        self.last_MM = None
+        self.clons = np.empty(0, dtype=np.float64)
+
+    def upto(self, MM):
+        '''
+        The clonality at each position from the highest mm level <= MM that has it
+        '''
+        MM = int(MM)
+        assert self.last_MM is None or MM >= self.last_MM, (MM, self.last_MM)
+        self.last_MM = MM
+
+        added = False
+        while self.next_level < len(self.levels) and int(self.levels[self.next_level][0]) <= MM:
+            s = self.levels[self.next_level][1]
+            positions = np.asarray(s.index, dtype=np.int64)
+            self.order.append(positions[~self.seen[positions]])
+            self.seen[positions] = True
+            self.values[positions] = s.values
+            self.next_level += 1
+            added = True
+
+        if added:
+            self.clons = self.values[np.concatenate(self.order)]
+        return self.clons
 
 def estimate_breadth(coverage):
     '''
