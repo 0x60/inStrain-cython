@@ -3,6 +3,7 @@
 import os
 import sys
 import json
+import bisect
 import h5py
 import time
 import psutil
@@ -73,15 +74,18 @@ def compare_scaffold(scaffold, cur_names, SNPtables, covTs, mLen, null_model, **
         log_message += '\n' + inStrain.logUtils.get_worker_log('Compare', scaffold, 'end')
         return (results, log_message)
 
+    # Each sample's covered positions only depend on that sample, so compute them once rather than per pair
+    covereds = [_covered_positions_by_mm(covT, min_cov) for covT in covTs]
+
     # Iterate through pairs
     i = 0
     snpLocs = []
     pair2mm2covOverlap = {}
     table = defaultdict(list)
-    for covT1, SNPtable1_ori, name1 in zip(covTs, SNPtables, cur_names):
+    for covT1, covered1, SNPtable1_ori, name1 in zip(covTs, covereds, SNPtables, cur_names):
         i += 1
         j = 0
-        for covT2, SNPtable2_ori, name2 in zip(covTs, SNPtables, cur_names):
+        for covT2, covered2, SNPtable2_ori, name2 in zip(covTs, covereds, SNPtables, cur_names):
             j += 1
 
             if i > j:
@@ -103,7 +107,7 @@ def compare_scaffold(scaffold, cur_names, SNPtables, covTs, mLen, null_model, **
                         scaffold, time.time())
                 logging.debug(nm)
 
-            mm2overlap, mm2coverage = calc_mm2overlap_v3(covT1, covT2, min_cov=min_cov, verbose=False, debug=debug)
+            mm2overlap, mm2coverage = _mm2overlap_from_covered(covered1, covered2)
             Mdb = _calc_SNP_count_v3(SNPtable1_ori, SNPtable2_ori, mm2overlap, null_model, min_freq=min_freq, debug=debug)
 
             table = _update_overlap_table(table, scaffold, mm2overlap, mm2coverage, Mdb, name1, name2, mLen)
@@ -153,24 +157,41 @@ def calc_mm2overlap_v3(covT1, covT2, min_cov=5, verbose=False, debug=False):
         mm2overlap -> dictionary to array of "True" where there's overlap and "False" where both are compared but there's not overlap
         mm2coverage -> dictionary of mm -> the alignment coverage
     '''
+    return _mm2overlap_from_covered(_covered_positions_by_mm(covT1, min_cov),
+                                    _covered_positions_by_mm(covT2, min_cov))
+
+def _covered_positions_by_mm(covT, min_cov):
+    '''
+    Return (sorted mm levels of covT, positions with cumulative coverage >= min_cov at each level,
+            the positions to use below the lowest level)
+    '''
+    cov = pd.Series(dtype='float64')
+    none_covered = cov[(cov >= min_cov)].index
+    mms = sorted(covT.keys())
+    positions = []
+    for mm in mms:
+        cov = cov.add(covT[mm], fill_value=0)
+        positions.append(cov[(cov >= min_cov)].index)
+    return mms, positions, none_covered
+
+def _covered_at(covered, mm):
+    '''Covered positions at mm: those of the sample's highest level <= mm'''
+    mms, positions, none_covered = covered
+    i = bisect.bisect_right(mms, mm)
+    return positions[i - 1] if i > 0 else none_covered
+
+def _mm2overlap_from_covered(covered1, covered2):
+    '''
+    calc_mm2overlap_v3 from precomputed _covered_positions_by_mm results
+    '''
     mm2overlap = {}
     mm2coverage = {}
 
-    # if debug != False:
-    #     scaffold, name1, name2 = debug
-
-    mms = sorted(list(set(covT1.keys()).union(set(covT2.keys()))))
-    cov1 = pd.Series(dtype='float64')
-    cov2 = pd.Series(dtype='float64')
+    mms = sorted(set(covered1[0]).union(set(covered2[0])))
     for mm in mms:
-        if mm in covT1:
-            cov1 = cov1.add(covT1[mm], fill_value=0)
-        if mm in covT2:
-            cov2 = cov2.add(covT2[mm], fill_value=0)
-
         # Figure out where each has min coverage
-        T1 = cov1[(cov1 >= min_cov)].index
-        T2 = cov2[(cov2 >= min_cov)].index
+        T1 = _covered_at(covered1, mm)
+        T2 = _covered_at(covered2, mm)
 
         # Figure out the total possible overlap
         coveredInEither = np.union1d(T1, T2)#, assume_unique=True)
@@ -274,12 +295,11 @@ def _calc_SNP_count_v3(SNPtable1, SNPtable2, mm2overlap, null_model, min_freq=.0
     for mm, cov_arr in mm2overlap.items():
 
         # Subset to bases that have coverage in both
-        covs = set(cov_arr)
-        #covs = cov_arr
+        covs = np.asarray(cov_arr)
 
         # These represent relevant counts at these posisions
         if len(SNPtable1) > 0:
-            s1_all = SNPtable1[[(p in covs) for p in SNPtable1['position'].values]].drop_duplicates(
+            s1_all = SNPtable1[np.isin(SNPtable1['position'].values, covs)].drop_duplicates(
                         subset=['position'], keep='last')
             del s1_all['mm']
             if len(s1_all) == 0:
@@ -289,7 +309,7 @@ def _calc_SNP_count_v3(SNPtable1, SNPtable2, mm2overlap, null_model, min_freq=.0
             s1_all = None
 
         if len(SNPtable2) > 0:
-            s2_all = SNPtable2[[(p in covs) for p in SNPtable2['position'].values]].drop_duplicates(
+            s2_all = SNPtable2[np.isin(SNPtable2['position'].values, covs)].drop_duplicates(
                         subset=['position'], keep='last')
             del s2_all['mm']
             if len(s2_all) == 0:
