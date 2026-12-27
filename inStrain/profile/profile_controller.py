@@ -5,10 +5,13 @@ This handles the argument parsing and logic for profiling bam files
 # Import packages
 import os
 import copy
+import queue
+import pysam
 import logging
 import pandas as pd
 from tqdm import tqdm
 import multiprocessing
+from collections import defaultdict, deque
 
 import inStrain.logUtils
 import inStrain.SNVprofile
@@ -17,6 +20,10 @@ import inStrain.GeneProfile
 import inStrain.profile.linkage
 import inStrain.profile.profile_utilities
 import inStrain.profile.snv_utilities
+
+
+# Tasks queued per worker process at a time; few, so merges get in ahead of later splits
+TASKS_PER_WORKER = 2
 
 
 class BamProfileController(object):
@@ -108,11 +115,26 @@ class BamProfileController(object):
         """
         logging.debug('Creating commands')
 
-        cmd_groups, Sprofile_dict, s2splits = prepare_commands(self.Fdb, self.bam_loc,
-                                                               self.scaff2sequence, self.profArgs)
+        cmd_groups, s2splits = prepare_commands(self.Fdb, self.bam_loc,
+                                                self.scaff2sequence, self.profArgs)
         self.cmd_groups = cmd_groups
-        self.Sprofile_dict = Sprofile_dict
         self.s2splits = s2splits
+
+        # A scaffold with one split is merged by the worker that profiles it; the others are
+        # merged once all of their splits are back
+        self.scaffolds_to_merge = {}
+        for scaff, splits in s2splits.items():
+            Sprofile = inStrain.profile.profile_utilities.ScaffoldSplitObject(splits)
+            Sprofile.scaffold = scaff
+            Sprofile.profile_genes = self.profile_genes
+            if self.profile_genes:
+                self.add_gene_info(Sprofile)
+            self.scaffolds_to_merge[scaff] = Sprofile
+
+        for cmds in cmd_groups:
+            for cmd in cmds:
+                if s2splits[cmd.scaffold] == 1:
+                    cmd.merge = self.scaffolds_to_merge.pop(cmd.scaffold)
 
         logging.debug('There are {0} cmd groups'.format(len(cmd_groups)))
 
@@ -120,20 +142,8 @@ class BamProfileController(object):
         """
         Do the actual multiprocessing involved
         """
-        # Establish command and result queues
-        self.make_profile_queues()
-
-        # Spawn worker processes for profiling splits
-        self.spawn_profile_workers()
-
-        # Get results from profiling splits
-        self.recieve_profile_results()
-
-        # Spwan worker processes for merging splits
-        self.spawn_profile_merge_workers()
-
-        # Get results from merging splits
-        self.recieve_merge_results()
+        # Profile splits and merge scaffolds
+        self.run_profile_tasks()
 
         # Collate and return results
         ISP = inStrain.profile.profile_utilities.gen_snv_profile(
@@ -156,83 +166,139 @@ class BamProfileController(object):
 
         self.ISP = ISP
 
-    def make_profile_queues(self):
+    def run_profile_tasks(self):
         """
-        Make the queues that will be used for profile multiprocessing
+        Profile every split, and merge each scaffold as soon as all of its splits are done
+
+        Splits of multi-split scaffolds come back to this process and wait here only until
+        their scaffold is complete; merges go out ahead of further splits. With more than one
+        process, only a few tasks per worker are queued at a time, so merges don't wait behind
+        every split
+        """
+        p = int(self.kwargs.get('processes', 6))
+
+        # Commands (and their sequences) are freed as they are sent
+        self.split_tasks = deque(('split', cmds) for cmds in self.cmd_groups)
+        self.cmd_groups = None
+        self.merge_tasks = deque()
+        self.splits_done = defaultdict(int)
+        self.scaff2Sprofile = {}
+
+        total = len(self.split_tasks) + len(self.scaffolds_to_merge)
+        self.pbar = tqdm(desc='Profiling splits and merging scaffolds: ', total=total)
+        try:
+            if p > 1:
+                self.run_profile_tasks_multi(p)
+            else:
+                samfile = pysam.AlignmentFile(self.bam_loc)
+                task = self.next_task()
+                while task is not None:
+                    self.handle_result(inStrain.profile.profile_utilities.run_profile_task(
+                        task, samfile, self.null_model, self.worker_args, self.read_table))
+                    task = self.next_task()
+        finally:
+            self.pbar.close()
+
+        assert len(self.scaffolds_to_merge) == 0, list(self.scaffolds_to_merge.keys())
+
+        # Same order as the scaffolds were profiled in, however the tasks finished
+        self.Sprofiles = [self.scaff2Sprofile[s] for s in self.s2splits if s in self.scaff2Sprofile]
+
+    def run_profile_tasks_multi(self, p):
+        """
+        Run the tasks on p worker processes
         """
         inStrain.logUtils.log_checkpoint("Profile", "initialize_multiprocessing", "start")
-
-        # Get the arguments
-        Sprofile_dict = self.Sprofile_dict
-        cmd_groups = self.cmd_groups
-
-
-        # Create the queues
         ctx = multiprocessing.get_context('spawn')
-        self.ctx = ctx
-
-        manager = self.ctx.Manager()
-        self.Sprofile_dict = manager.dict(Sprofile_dict)  # Holds a synced directory of splits
-
-        self.log_list = ctx.Queue()
-        self.split_cmd_queue = ctx.Queue()
-        self.sprofile_cmd_queue = ctx.Queue()
-        self.sprofile_result_queue = ctx.Queue()
-        self.Sprofiles = []
-
-        # Submit commands to the queues
-        logging.debug("Submitting split tasks to queue")
-        for i, cmd_group in enumerate(cmd_groups):
-            self.split_cmd_queue.put(cmd_group)
-
-        logging.debug("Submitting merge tasks to queue")
-        c = 0
-        for cmd_group in self.gen_merge_cmds():
-            self.sprofile_cmd_queue.put(cmd_group)
-            c += 1
-        self.num_merge_groups = c
-
+        task_queue = ctx.Queue()
+        self.result_queue = ctx.Queue()
         inStrain.logUtils.log_checkpoint("Profile", "initialize_multiprocessing", "end")
 
-    def gen_merge_cmds(self):
-        processes = self.profArgs.get('processes', 6)
-        s2splits = self.s2splits
-        scaffolds_to_profile = list(s2splits.keys())
+        inStrain.logUtils.log_checkpoint("Profile", "SpawningSplitWorkers", "start")
+        self.processes = []
+        for i in range(0, p):
+            self.processes.append(ctx.Process(
+                target=inStrain.profile.profile_utilities.profile_worker,
+                args=(task_queue,
+                      self.result_queue,
+                      self.null_model,
+                      self.bam_loc,
+                      self.worker_args,
+                      self.read_table)))
+        for proc in self.processes:
+            proc.start()
+        inStrain.logUtils.log_checkpoint("Profile", "SpawningSplitWorkers", "end")
 
-        s2g = {}
-        if self.profile_genes:
-            for scaff, gdb in self.scaff_2_gene_database.items():
-                s2g[scaff] = len(gdb)
-        for scaff, splits in s2splits.items():
-            if scaff not in s2g:
-                s2g[scaff] = splits * 50
+        try:
+            queued = 0
+            while True:
+                while queued < TASKS_PER_WORKER * p:
+                    task = self.next_task()
+                    if task is None:
+                        break
+                    task_queue.put(task)
+                    queued += 1
+                if queued == 0:
+                    break
 
+                self.handle_result(self.get_result())
+                queued -= 1
 
-        SECONDS = min(60, sum(inStrain.GeneProfile.calc_estimated_runtime(s2g[scaffold]) for scaffold in scaffolds_to_profile) / (
-                    processes + 1))
+            for proc in self.processes:
+                task_queue.put(None)
+            for proc in self.processes:
+                proc.join(timeout=60)
 
-        cmds = []
-        seconds = 0
-        for scaff, splits in s2splits.items():
-            Sprofile = inStrain.profile.profile_utilities.ScaffoldSplitObject(splits)
-            Sprofile.scaffold = scaff
-            Sprofile.profile_genes = self.profile_genes
+        finally:
+            inStrain.logUtils.log_checkpoint("Profile", "TerminatingSplitWorkers", "start")
+            for proc in self.processes:
+                if proc.is_alive():
+                    proc.terminate()
+            inStrain.logUtils.log_checkpoint("Profile", "TerminatingSplitWorkers", "end")
 
-            if self.profile_genes:
-                self.add_gene_info(Sprofile)
+    def next_task(self):
+        """
+        The next task to run (merges first), or None if there is nothing to run now
+        """
+        if len(self.merge_tasks) > 0:
+            return self.merge_tasks.popleft()
+        if len(self.split_tasks) > 0:
+            return self.split_tasks.popleft()
+        return None
 
-            # Add estimated seconds
-            seconds += inStrain.GeneProfile.calc_estimated_runtime(s2g[scaff])
-            cmds.append(Sprofile)
+    def get_result(self):
+        """
+        Wait for the next result from a worker; fail instead of waiting forever if one died
+        """
+        while True:
+            try:
+                return self.result_queue.get(timeout=60)
+            except queue.Empty:
+                dead = [proc for proc in self.processes if not proc.is_alive()]
+                if len(dead) > 0:
+                    raise Exception("{0} profile worker(s) stopped unexpectedly (exit codes {1}); "
+                                    "a worker can be killed for running out of memory".format(
+                                    len(dead), [proc.exitcode for proc in dead]))
 
-            # See if you're done
-            if seconds >= SECONDS:
-                yield cmds
-                seconds = 0
-                cmds = []
+    def handle_result(self, result):
+        """
+        Record a task's result, and queue merges for scaffolds whose splits are now all done
+        """
+        splits, Sprofiles, log = result
+        logging.debug(log)
 
-        if len(cmds) > 0:
-            yield cmds
+        for scaff, number, Split in splits:
+            Sprofile = self.scaffolds_to_merge[scaff].update_splits(number, Split)
+            self.splits_done[scaff] += 1
+            if self.splits_done[scaff] == Sprofile.number_splits:
+                self.merge_tasks.append(('merge', [self.scaffolds_to_merge.pop(scaff)]))
+
+        for Sprofile in Sprofiles:
+            if Sprofile is not None:
+                logging.debug(Sprofile.merge_log)
+                self.scaff2Sprofile[Sprofile.scaffold] = Sprofile
+
+        self.pbar.update(1)
 
     def add_gene_info(self, Sprofile):
         if Sprofile.scaffold in self.scaff_2_gene_database:
@@ -241,154 +307,6 @@ class BamProfileController(object):
         else:
             return
 
-
-    def spawn_profile_workers(self):
-        """
-        Spawn worker threads for profiling splits; or just run them all if a single core
-        """
-        p = int(self.kwargs.get('processes', 6))
-
-        if p > 1:
-            inStrain.logUtils.log_checkpoint("Profile", "SpawningSplitWorkers", "start")
-            self.processes = []
-            for i in range(0, p):
-                self.processes.append(self.ctx.Process(
-                    target=inStrain.profile.profile_utilities.split_profile_worker,
-                    args=(self.split_cmd_queue,
-                          self.Sprofile_dict,
-                          self.log_list,
-                          self.null_model,
-                          self.bam_loc,
-                          self.worker_args,
-                          self.read_table)))
-            for proc in self.processes:
-                proc.start()
-            inStrain.logUtils.log_checkpoint("Profile", "SpawningSplitWorkers", "end")
-
-        else:
-            inStrain.profile.profile_utilities.split_profile_worker(self.split_cmd_queue,
-                                                                    self.Sprofile_dict,
-                                                                    self.log_list,
-                                                                    self.null_model,
-                                                                    self.bam_loc,
-                                                                    self.worker_args,
-                                                                    self.read_table,
-                                                                    single_thread=True)
-            logging.info("Done profiling splits")
-
-    def recieve_profile_results(self):
-        """
-        Get the results from the queues for profiling splits
-        """
-        p = int(self.kwargs.get('processes', 6))
-        total_cmd_count = len(self.cmd_groups)
-
-        if p > 1:
-            # Set up progress bar
-            pbar = tqdm(desc='Profiling splits: ', total=total_cmd_count)
-
-            # Get the splits
-            received_splits = 0
-            while received_splits < total_cmd_count:
-                try:
-                    log = self.log_list.get()
-                    logging.debug(log)
-                    pbar.update(1)
-                    received_splits += 1
-                except KeyboardInterrupt:
-                    for proc in self.processes:
-                        proc.terminate()
-                    break
-
-            # Close progress bar
-            pbar.close()
-            inStrain.logUtils.log_checkpoint("Profile", "TerminatingSplitWorkers", "start")
-            for proc in self.processes:
-                proc.terminate()
-            inStrain.logUtils.log_checkpoint("Profile", "TerminatingSplitWorkers", "end")
-
-        else:
-            # Get the splits
-            received_splits = 0
-            while received_splits < total_cmd_count:
-                try:
-                    log = self.log_list.get(timeout=5)
-                    logging.debug(log)
-                    received_splits += 1
-                except:
-                    logging.warning("Missing splits; {0} {1}".format(self.cmd_groups, self.split_cmd_queue))
-                    assert False
-
-    def spawn_profile_merge_workers(self):
-        """
-        Spawn worker threads for merging splits; or just run them all if a single core
-        """
-        p = int(self.kwargs.get('processes', 6))
-
-        logging.debug('Establishing processes for merging')
-        if p > 1:
-            self.processes = []
-            for i in range(0, p):
-                self.processes.append(self.ctx.Process(
-                    target=inStrain.profile.profile_utilities.merge_profile_worker,
-                    args=(self.sprofile_cmd_queue,
-                          self.Sprofile_dict,
-                          self.sprofile_result_queue,
-                          self.null_model)))
-            for proc in self.processes:
-                proc.start()
-
-        else:
-            inStrain.profile.profile_utilities.merge_profile_worker(
-                self.sprofile_cmd_queue,
-                self.Sprofile_dict,
-                self.sprofile_result_queue,
-                self.null_model,
-                single_thread=True)
-
-    def recieve_merge_results(self):
-        """
-        Get the results from queues after doing merges
-        """
-        p = int(self.kwargs.get('processes', 6))
-
-        Sprofiles = []
-        if p > 1:
-            # Set up progress bar
-            pbar = tqdm(desc='Merging splits and profiling genes: ', total=self.num_merge_groups)
-
-            # Get results
-            received_profiles = 0
-            while received_profiles < self.num_merge_groups:
-                try:
-                    Sprofile_group = self.sprofile_result_queue.get()
-                    for Sprofile in Sprofile_group:
-                        if Sprofile is not None:
-                            logging.debug(Sprofile.merge_log)
-                            Sprofiles.append(Sprofile)
-                    pbar.update(1)
-                    received_profiles += 1
-                except KeyboardInterrupt:
-                    break
-
-            # Close multi-processing
-            for proc in self.processes:
-                proc.terminate()
-
-            # Close progress bar
-            pbar.close()
-
-        else:
-            # Get results
-            received_profiles = 0
-            while received_profiles < self.num_merge_groups:
-                Sprofile_group = self.sprofile_result_queue.get(timeout=5)
-                for Sprofile in Sprofile_group:
-                    logging.debug(Sprofile.merge_log)
-                    Sprofiles.append(Sprofile)
-                received_profiles += 1
-
-        self.Sprofiles = Sprofiles
 
 
 class profile_command():
@@ -416,7 +334,6 @@ def prepare_commands(Fdb, bam, scaff2sequence, args):
         SECONDS = 60
 
     cmd_groups = []
-    Sdict = {}
     s2splits = {}
 
     seconds = 0
@@ -437,9 +354,7 @@ def prepare_commands(Fdb, bam, scaff2sequence, args):
             cmd.end = end
             cmd.split_number = int(row['split_number'])
             cmd.sequence = scaff2sequence[scaff][start:end + 1]
-
-            # Add to the Sdict
-            Sdict[scaff + '.' + str(row['split_number'])] = None
+            cmd.merge = None
 
             # Add estimated seconds
             seconds += calc_estimated_runtime(s2p[scaff]) / s2splits[scaff]
@@ -454,11 +369,7 @@ def prepare_commands(Fdb, bam, scaff2sequence, args):
     if len(cmds) > 0:
         cmd_groups.append(cmds)
 
-    # Make the MergeProfile command groups
-
-
-
-    return cmd_groups, Sdict, s2splits
+    return cmd_groups, s2splits
 
 
 def calc_estimated_runtime(pairs):

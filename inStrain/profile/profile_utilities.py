@@ -9,6 +9,7 @@ import scipy
 import psutil
 import random
 import logging
+import itertools
 import resource
 import traceback
 import numpy as np
@@ -41,85 +42,121 @@ RAREFY_SEED = 1712
 # get_query_sequences() lower-cases bases of reverse-strand reads
 P2C_STRANDED = {**P2C, **{b.lower(): i for b, i in P2C.items()}}
 
-def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
-                        null_model, bam, worker_args, read_table, single_thread=False):
+def profile_worker(task_queue, result_queue, null_model, bam, worker_args, read_table):
     '''
-    A worker to profile splits that can be multi-processed
+    A worker that profiles splits and merges scaffolds, for multi-processing
 
-    Kind of a wrapper for the function "split_profile_wrapper_groups"
+    Runs tasks from task_queue (see run_profile_task) and puts each result on result_queue,
+    until it gets None
 
     Args:
-        split_cmd_queue: A queue of split commands to grab
-        Sprofile_dict: A dictionary to store processed splits
-        log_list: A queue to put logs
-
+        task_queue: A queue of tasks to grab
+        result_queue: A queue to put results
         null_model: Used for SNP profiling (needs to be pre-generated)
         bam: Location of .bam file
         worker_args: Profile arguments, shared by every split
         read_table: ReadLevelTable of the filtered read pairs
-
-    Keyword Args:
-        singe_thread: Run in single_thread mode
     '''
-    # Initilize the .bam file
-    bam_init = samfile = pysam.AlignmentFile(bam)
-
     # Apply patch
     inStrain.controller.patch_mp_connection_bpo_17560()
 
-    j = 0
-    pid = os.getpid()
+    # Initilize the .bam file
+    samfile = pysam.AlignmentFile(bam)
+
     while True:
-        j += 1
-        group_name = "{0}_{1}".format(pid, j)
-        group_log = inStrain.logUtils.get_group_log('SplitProfile', group_name, 'start')
+        task = task_queue.get(True)
+        if task is None:
+            return
+        result_queue.put(run_profile_task(task, samfile, null_model, worker_args, read_table))
 
-        # Get command
-        if not single_thread:
-            cmds = split_cmd_queue.get(True)
-        else:
-            try:
-                cmds = split_cmd_queue.get(timeout=5)
-            except:
-                return
+_task_numbers = itertools.count(1)
 
-        # Process split
-        Splits = split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args, read_table)
-        LOG = ''
-        for Split in Splits:
+def run_profile_task(task, samfile, null_model, worker_args, read_table):
+    '''
+    Run one task of BamProfileController
+
+    Args:
+        task: ('split', [profile_command]) to profile splits, or ('merge', [ScaffoldSplitObject])
+            to merge scaffolds whose splits are all done. A profile_command whose .merge is a
+            ScaffoldSplitObject is its scaffold's only split, and is merged right away
+        samfile: A pre-initialized pysam.AlignmentFile
+
+    Returns:
+        (splits, Sprofiles, log): splits is a list of (scaffold, split_number, SplitObject or None
+        if profiling failed) for the splits still to merge; Sprofiles is a list of merged
+        scaffold_profile (or None if merging failed)
+    '''
+    kind, cmds = task
+    group_name = "{0}_{1}".format(os.getpid(), next(_task_numbers))
+    worker_type = 'SplitProfile' if kind == 'split' else 'MergeProfile'
+    group_log = inStrain.logUtils.get_group_log(worker_type, group_name, 'start')
+
+    splits = []
+    Sprofiles = []
+    LOG = ''
+    if kind == 'merge':
+        for Sprofile in cmds:
+            Sprofiles.append(merge_scaffold(Sprofile, null_model))
+
+    else:
+        for cmd in cmds:
+            Split = profile_split_command(cmd, samfile, null_model, worker_args, read_table)
             # This is an error
             if type(Split) == type('string'):
                 LOG += Split
-                continue
-            Sprofile_dict[Split.scaffold + '.' + str(Split.split_number)] = Split
-            LOG += Split.log + '\n'
+                Split = None
+            else:
+                LOG += getattr(Split, 'log', '') + '\n'
 
-        group_log += inStrain.logUtils.get_group_log('SplitProfile', group_name, 'end')
-        LOG += group_log + '\n'
-        log_list.put(LOG)
+            if cmd.merge is None:
+                splits.append((cmd.scaffold, cmd.split_number, Split))
+            else:
+                Sprofiles.append(merge_scaffold(cmd.merge.update_splits(0, Split), null_model))
 
-def split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args, read_table):
+    group_log += inStrain.logUtils.get_group_log(worker_type, group_name, 'end')
+    LOG += group_log + '\n'
+    return splits, Sprofiles, LOG
+
+def profile_split_command(cmd, samfile, null_model, worker_args, read_table):
     '''
-    A wrapper to profile a list of splits and handle exceptions
+    Profile the split of a profile_command; return a log message instead if that fails
 
     This is really based around the method "profile_split"
     '''
-    results = []
-    for cmd in cmds:
-        try:
-            results.append(profile_split(bam_init, cmd.scaffold, cmd.start,
-                            cmd.end, cmd.split_number, cmd.sequence,
-                            read_table.scaffold(cmd.scaffold),
-                            null_model, bam_name=cmd.samfile, **worker_args))
-        except Exception as e:
-            print(e)
-            traceback.print_exc()
+    try:
+        return profile_split(samfile, cmd.scaffold, cmd.start,
+                        cmd.end, cmd.split_number, cmd.sequence,
+                        read_table.scaffold(cmd.scaffold),
+                        null_model, bam_name=cmd.samfile, **worker_args)
+    except Exception as e:
+        print(e)
+        traceback.print_exc()
 
-            t = time.strftime('%m-%d %H:%M')
-            log_message = "\n{1} DEBUG FAILURE SplitException {0} {2}\n"\
-                            .format(cmd.scaffold, t, cmd.split_number)
-            results.append(log_message)
-    return results
+        t = time.strftime('%m-%d %H:%M')
+        return "\n{1} DEBUG FAILURE SplitException {0} {2}\n"\
+                        .format(cmd.scaffold, t, cmd.split_number)
+
+def merge_scaffold(Sprofile, null_model):
+    '''
+    Merge the splits of a ScaffoldSplitObject and profile its genes
+
+    Returns:
+        scaffold_profile, or None if the merge failed
+    '''
+    Sprofile.null_model = null_model
+    Sprofile = Sprofile.merge()
+
+    if Sprofile is not None:
+        if Sprofile.profile_genes:
+            try:
+                Sprofile.run_profile_genes()
+            except Exception as e:
+                t = time.strftime('%m-%d %H:%M')
+                Sprofile.merge_log += "\n{1} DEBUG FAILURE GeneException {0}".format(str(Sprofile.scaffold), t)
+
+                error_code = f"\n{str(e)}\n{str(traceback.format_exc())}"
+                Sprofile.merge_log += error_code
+    return Sprofile
 
 
 def profile_split(samfile, scaffold, start, end, split_number,
@@ -347,62 +384,6 @@ def shrink_basewise(mm2array, name, start=0, len=0):
         del mm2array[mm]
 
     return mm2bases
-
-def merge_profile_worker(sprofile_cmd_queue, Sprofile_dict, Sprofiles,
-                        null_model, single_thread=False):
-    '''
-    Worker to merge_splits
-    '''
-    # Apply patch
-    inStrain.controller.patch_mp_connection_bpo_17560()
-
-    j = 0
-    pid = os.getpid()
-    while True:
-        j += 1
-        group_name = "{0}_{1}".format(pid, j)
-        group_log = inStrain.logUtils.get_group_log('MergeProfile', group_name, 'start')
-
-        if not single_thread:
-            cmds = sprofile_cmd_queue.get(True)
-        else:
-            try:
-                cmds = sprofile_cmd_queue.get(timeout=5)
-            except:
-                return
-
-        last_c = len(cmds) - 1
-        result_list = []
-        for c, cmd in enumerate(cmds):
-            Sprofile = cmd
-            Sprofile.null_model = null_model
-
-            for i in range(Sprofile.number_splits):
-                Sprofile = Sprofile.update_splits(i, Sprofile_dict.pop(
-                                                Sprofile.scaffold + '.' + str(i)))
-
-            Sprofile = Sprofile.merge()
-
-            if Sprofile is not None:
-                if Sprofile.profile_genes:
-                    try:
-                        Sprofile.run_profile_genes()
-                    except Exception as e:
-                        t = time.strftime('%m-%d %H:%M')
-                        Sprofile.merge_log += "\n{1} DEBUG FAILURE GeneException {0}".format(str(Sprofile.scaffold), t)
-
-                        error_code = f"\n{str(e)}\n{str(traceback.format_exc())}"
-                        Sprofile.merge_log += error_code
-
-            if c == last_c:
-                try:
-                    group_log += inStrain.logUtils.get_group_log('MergeProfile', group_name, 'end')
-                    Sprofile.merge_log += "\n{0}".format(group_log)
-                except:
-                    pass
-            result_list.append(Sprofile)
-
-        Sprofiles.put(result_list)
 
 def merge_basewise(mm2array_list):
     NAME2TYPE = {'coverage':'int32', 'clonality':'float32', 'snpCounted':'bool'}
