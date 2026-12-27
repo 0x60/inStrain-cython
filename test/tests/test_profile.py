@@ -1229,9 +1229,10 @@ def test_profile_17(BTO):
     with open(rr, 'r') as o:
         for line in o.readlines():
             line = line.strip()
-            if 'FailureScaffoldHeaderTesting' in line:
+            # "Longest running unit" lines name whichever unit happened to be slowest
+            if 'FailureScaffoldHeaderTesting' in line and 'Longest running unit' not in line:
                 got += 1
-    assert got == 3, got
+    assert got == 1, got
     os.remove(rr)
 
     # Make it not crash on that scaffold
@@ -1252,9 +1253,10 @@ def test_profile_17(BTO):
     with open(rr, 'r') as o:
         for line in o.readlines():
             line = line.strip()
-            if 'FailureScaffoldHeaderTesting' in line:
+            # "Longest running unit" lines name whichever unit happened to be slowest
+            if 'FailureScaffoldHeaderTesting' in line and 'Longest running unit' not in line:
                 got += 1
-    assert got == 3, got
+    assert got == 0, got
     os.remove(rr)
 
     # Make it crash on the gene profile
@@ -1275,9 +1277,10 @@ def test_profile_17(BTO):
     with open(rr, 'r') as o:
         for line in o.readlines():
             line = line.strip()
-            if 'FailureScaffoldHeaderTesting' in line:
+            # "Longest running unit" lines name whichever unit happened to be slowest
+            if 'FailureScaffoldHeaderTesting' in line and 'Longest running unit' not in line:
                 got += 1
-    assert got == 4, got
+    assert got == 1, got
     os.remove(rr)
 
 def test_profile_18(BTO):
