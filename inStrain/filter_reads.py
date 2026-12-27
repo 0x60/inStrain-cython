@@ -908,19 +908,25 @@ def get_paired_reads(samfile, scaff):
         return {}, log_message
 
     for read in iter:
+        # get_blocks() gives the same first / last aligned position as get_reference_positions()
+        # without building a list of every position
+        blocks = read.get_blocks()
+
         # Dont use unmapped reads
-        if read.get_reference_positions() == []:
+        if blocks == []:
             continue
+        first_pos = blocks[0][0]
+        last_pos = blocks[-1][1] - 1
 
         # Add a read the first time you see it
-        elif read.query_name not in pair2info:
+        if read.query_name not in pair2info:
             pair2info[read.query_name] = np.array([read.get_tag('NM'),
                                             -1,
                                             read.mapping_quality,
                                             read.infer_query_length(),
                                             1,
-                                            read.get_reference_positions()[0],
-                                            read.get_reference_positions()[-1]], dtype="int64")
+                                            first_pos,
+                                            last_pos], dtype="int64")
 
         # If we've seen this read's pair before
         elif read.query_name in pair2info:
@@ -938,10 +944,10 @@ def get_paired_reads(samfile, scaff):
 
             # If the number of reads is 2, calculate insert size
             if pair2info[read.query_name][i2o['reads']] == 2:
-                if read.get_reference_positions()[-1] > pair2info[read.query_name][i2o['start']]:
-                    pair2info[read.query_name][i2o['insert_distance']] = read.get_reference_positions()[-1] - pair2info[read.query_name][i2o['start']]
+                if last_pos > pair2info[read.query_name][i2o['start']]:
+                    pair2info[read.query_name][i2o['insert_distance']] = last_pos - pair2info[read.query_name][i2o['start']]
                 else:
-                    pair2info[read.query_name][i2o['insert_distance']] = pair2info[read.query_name][i2o['stop']] - read.get_reference_positions()[0]
+                    pair2info[read.query_name][i2o['insert_distance']] = pair2info[read.query_name][i2o['stop']] - first_pos
 
             # Otherwise get rid of insert distance
             else:
