@@ -29,7 +29,7 @@ WINDOWS = [(0, 3000), (5000, 9000)]
 
 
 # ---------------------------------------------------------------------------------------------
-# Reference implementations (copied from inStrain 1.12.2 before optimization)
+# Reference implementations (copied from inStrain 1.6.3 before optimization)
 # ---------------------------------------------------------------------------------------------
 
 def _reference_get_base_counts_mm(pileupcolumn, R2M):
@@ -136,17 +136,16 @@ def _reference_mm2overlap(covT1, covT2, min_cov=5):
             cov1 = cov1.add(covT1[mm], fill_value=0)
         if mm in covT2:
             cov2 = cov2.add(covT2[mm], fill_value=0)
-        T1 = cov1[(cov1 >= min_cov)].index
-        T2 = cov2[(cov2 >= min_cov)].index
-        either = np.union1d(T1, T2)
-        both = np.intersect1d(T1, T2, assume_unique=True)
+        T1 = set(cov1[(cov1 >= min_cov)].index)
+        T2 = set(cov2[(cov2 >= min_cov)].index)
+        either = T1.union(T2)
+        both = T1.intersection(T2)
         mm2overlap[mm] = both
         mm2coverage[mm] = len(both) / len(either) if len(either) > 0 else 0
     return mm2overlap, mm2coverage
 
 
 def _reference_characterize_SNPs(gdb, Sdb, gene2sequence):
-    from Bio.Seq import Seq, MutableSeq
     table = defaultdict(list)
     for i, row in Sdb.iterrows():
         db = gdb[(gdb['start'] <= row['position']) & (gdb['end'] >= row['position'])]
@@ -165,11 +164,11 @@ def _reference_characterize_SNPs(gdb, Sdb, gene2sequence):
             if db['direction'].tolist()[0] == '-1':
                 original_sequence = original_sequence.reverse_complement()
             snp_start = row['position'] - db['start'].tolist()[0]
-            new_sequence = MutableSeq(str(original_sequence))
+            new_sequence = original_sequence.tomutable()
             new_sequence[snp_start] = row['con_base']
             if new_sequence[snp_start] == original_sequence[snp_start]:
                 new_sequence[snp_start] = row['var_base']
-            new_sequence = Seq(str(new_sequence))
+            new_sequence = new_sequence.toseq()
             if db['direction'].tolist()[0] == '-1':
                 old_aa_sequence = original_sequence.reverse_complement().translate()
                 new_aa_sequence = new_sequence.reverse_complement().translate()
@@ -202,11 +201,11 @@ def _reference_gene_snp_counts(gdb, xdb):
             table['gene'].append(row['gene'])
             table['gene_length'].append(gLen)
             table['divergent_site_count'].append(len(db))
-            for name, is_type in zip(['SNS', 'SNV'], [db['allele_count'] == 1, db['allele_count'] > 1]):
-                table['{0}_count'.format(name)].append(len(db[is_type]))
+            for allele_count, name in zip([1, 2], ['SNS', 'SNV']):
+                table['{0}_count'.format(name)].append(len(db[db['allele_count'] == allele_count]))
                 for snp_type in ['N', 'S']:
                     table["{0}_{1}_count".format(name, snp_type)].append(
-                        len(db[is_type & (db['mutation_type'] == snp_type)]))
+                        len(db[(db['allele_count'] == allele_count) & (db['mutation_type'] == snp_type)]))
     return pd.DataFrame(table)
 
 
@@ -355,10 +354,12 @@ def _snv_tables_with_genes(BTO, max_scaffolds=15):
 def test_characterize_snps_matches_full_translation(BTO):
     """Codon-only translation gives the same mutation calls as translating the whole gene"""
     for scaffold, gdb, gene2sequence, Ldb in _snv_tables_with_genes(BTO):
-        Sdb = Ldb.sort_values('mm').drop_duplicates(subset=['scaffold', 'position'], keep='last') \
+        # Same selection as 1.6.3's Characterize_SNPs_wrapper
+        Sdb = Ldb.drop_duplicates(subset=['scaffold', 'position'], keep='last') \
             .sort_index().drop(columns=['mm'])
         Sdb['position'] = Sdb['position'].astype(int)
-        Sdb = Sdb[Sdb['allele_count'].astype(int) > 0]
+        allele_count = Sdb['allele_count'].astype(int)
+        Sdb = Sdb[(allele_count > 0) & (allele_count <= 2)]
         expected = _reference_characterize_SNPs(gdb, Sdb, gene2sequence)
         actual = inStrain.GeneProfile.characterize_SNPs(gdb, Sdb, gene2sequence)
         pd.testing.assert_frame_equal(actual, expected, check_dtype=False)
@@ -384,8 +385,6 @@ def test_mm2overlap_matches_reference(BTO):
     assert len(shared) > 0
     for scaffold in shared:
         expected_overlap, expected_cov = _reference_mm2overlap(covT1s[scaffold], covT2s[scaffold])
-        actual_overlap, actual_cov = inStrain.readComparer.calc_mm2overlap_v3(covT1s[scaffold], covT2s[scaffold])
+        actual_overlap, actual_cov = inStrain.readComparer.calc_mm2overlap(covT1s[scaffold], covT2s[scaffold])
         assert actual_cov == expected_cov
-        assert actual_overlap.keys() == expected_overlap.keys()
-        for mm in expected_overlap:
-            assert np.array_equal(np.asarray(actual_overlap[mm]), np.asarray(expected_overlap[mm]))
+        assert actual_overlap == expected_overlap

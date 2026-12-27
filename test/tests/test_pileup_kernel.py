@@ -4,6 +4,7 @@ the pure-Python loop it replaced (tests/reference_profile.py), including the see
 clonality draws.
 """
 
+import os
 from collections import defaultdict
 
 import numpy as np
@@ -11,6 +12,7 @@ import pandas as pd
 import pysam
 import pytest
 
+import inStrain
 import inStrain.profile.profile_utilities
 import inStrain.profile.snv_utilities
 import tests.reference_profile as reference
@@ -31,7 +33,9 @@ def _run(process_bam_sites, bam, scaffold, start, end, seq, R2M, store_everythin
         'snv2mm2counts': {}, 'Stable': defaultdict(list),
         'pileup_counts': np.zeros(shape=(mLen, 4), dtype=int) if store_everything else None,
     }
-    null_model = inStrain.profile.snv_utilities.load_null_model(**KWARGS)
+    # Built the way 1.6.3's profile_controller builds it
+    null_loc = os.path.join(os.path.dirname(inStrain.__file__), 'helper_files', 'NullModel.txt')
+    null_model = inStrain.profile.snv_utilities.generate_snp_model(null_loc, fdr=1e-6)
     with pysam.AlignmentFile(bam) as samfile:
         iterator = samfile.pileup(scaffold, truncate=True, max_depth=100000, stepper='nofilter',
                                   compute_baq=True, ignore_orphans=True, ignore_overlaps=True,
