@@ -42,7 +42,7 @@ RAREFY_SEED = 1712
 P2C_STRANDED = {**P2C, **{b.lower(): i for b, i in P2C.items()}}
 
 def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
-                        null_model, bam, worker_args, single_thread=False):
+                        null_model, bam, worker_args, read_table, single_thread=False):
     '''
     A worker to profile splits that can be multi-processed
 
@@ -56,6 +56,7 @@ def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
         null_model: Used for SNP profiling (needs to be pre-generated)
         bam: Location of .bam file
         worker_args: Profile arguments, shared by every split
+        read_table: ReadLevelTable of the filtered read pairs
 
     Keyword Args:
         singe_thread: Run in single_thread mode
@@ -83,7 +84,7 @@ def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
                 return
 
         # Process split
-        Splits = split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args)
+        Splits = split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args, read_table)
         LOG = ''
         for Split in Splits:
             # This is an error
@@ -97,7 +98,7 @@ def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
         LOG += group_log + '\n'
         log_list.put(LOG)
 
-def split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args):
+def split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args, read_table):
     '''
     A wrapper to profile a list of splits and handle exceptions
 
@@ -107,7 +108,8 @@ def split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args):
     for cmd in cmds:
         try:
             results.append(profile_split(bam_init, cmd.scaffold, cmd.start,
-                            cmd.end, cmd.split_number, cmd.sequence, cmd.R2M,
+                            cmd.end, cmd.split_number, cmd.sequence,
+                            read_table.scaffold(cmd.scaffold),
                             null_model, bam_name=cmd.samfile, **worker_args))
         except Exception as e:
             print(e)
@@ -132,7 +134,8 @@ def profile_split(samfile, scaffold, start, end, split_number,
         end: Where to end profiling the scaffold (inclusive 0-based)
         split_number: Int representation of the split number
         seq: The sequence of the scaffold
-        R2M: A dictionary of read -> number of mismatches
+        R2M: A dictionary of read -> number of mismatches, a set of reads, or a
+            read_table.ScaffoldReads
         null_model: An initialized null_model
 
     Returns:

@@ -21,7 +21,7 @@ from cpython.unicode cimport PyUnicode_DecodeUTF8
 from cpython.pycapsule cimport PyCapsule_GetPointer
 from libc.stdint cimport int64_t, uint8_t, uint32_t
 from libc.stdlib cimport malloc, realloc, free
-from libc.string cimport memset, strlen
+from libc.string cimport memset, memcmp, strlen
 from libc.math cimport NAN
 
 from pysam.libchtslib cimport (bam1_t, bam_pileup1_t, bam_mplp_t,
@@ -31,6 +31,7 @@ from numpy.random cimport bitgen_t
 from numpy.random.c_distributions cimport random_multinomial, binomial_t
 
 import pysam.libchtslib
+import inStrain.profile.read_table
 import inStrain.profile.snv_utilities
 import inStrain.profile.profile_utilities
 
@@ -65,10 +66,29 @@ cdef mplp_set_constructor_f _set_constructor = <mplp_set_constructor_f><size_t>c
     ctypes.CDLL(pysam.libchtslib.__file__).bam_mplp_constructor, ctypes.c_void_p).value
 
 
+cdef inline int _cmp_padded(const char *q, size_t q_len, const char *e, size_t width) noexcept:
+    """Compare a read name with a zero-padded table entry, in numpy's "S" sort order"""
+    cdef size_t n = q_len if q_len < width else width
+    cdef int r = memcmp(q, e, n)
+    if r != 0:
+        return r
+    if q_len == width:
+        return 0
+    if q_len > width:
+        return 1
+    return 0 if e[q_len] == 0 else -1
+
+
 cdef class _ReadLevels:
     """read name -> dense mm-level index, for the split being profiled"""
     cdef object r2m
     cdef bint is_dict
+    cdef bint is_table
+    cdef bint table_from_sets
+    cdef const uint8_t[:, ::1] table_names
+    cdef const int64_t[::1] table_mms
+    cdef size_t table_width
+    cdef int64_t table_size
     cdef dict index_of_mm
     cdef list mms           # dense index -> mm value, as stored in R2M
     cdef object error
@@ -76,12 +96,44 @@ cdef class _ReadLevels:
     def __cinit__(self, r2m):
         self.r2m = r2m
         self.is_dict = type(r2m) == type({})
+        self.is_table = isinstance(r2m, inStrain.profile.read_table.ScaffoldReads)
         self.index_of_mm = {}
         self.mms = []
         self.error = None
+        if self.is_table:
+            self.table_from_sets = r2m.from_sets
+            self.table_size = len(r2m.names)
+            self.table_width = r2m.names.dtype.itemsize
+            if self.table_size > 0:
+                self.table_names = r2m.names.view(np.uint8).reshape(self.table_size, self.table_width)
+                self.table_mms = r2m.mms
+
+    cdef object table_lookup(self, const char *qname):
+        """mm level of a read in a ScaffoldReads table, or None"""
+        cdef size_t q_len = strlen(qname)
+        cdef int64_t lo = 0, hi = self.table_size, mid
+        cdef int r
+        if q_len > self.table_width:
+            return None
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            r = _cmp_padded(qname, q_len, <const char *>&self.table_names[mid, 0], self.table_width)
+            if r == 0:
+                return 0 if self.table_from_sets else np.int64(self.table_mms[mid])
+            if r < 0:
+                hi = mid
+            else:
+                lo = mid + 1
+        return None
 
     cdef int64_t level(self, const bam1_t *b):
         cdef const char *qname = bam_get_qname(<bam1_t *>b)
+        if self.is_table:
+            mm = self.table_lookup(qname)
+            if mm is None:
+                return -1
+            return self.dense_index(mm)
+
         name = PyUnicode_DecodeUTF8(qname, strlen(qname), NULL)
         if self.is_dict:
             mm = self.r2m.get(name)
@@ -91,7 +143,9 @@ cdef class _ReadLevels:
             mm = 0
         else:
             return -1
+        return self.dense_index(mm)
 
+    cdef int64_t dense_index(self, mm):
         index = self.index_of_mm.get(mm)
         if index is None:
             index = len(self.mms)

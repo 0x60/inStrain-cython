@@ -24,18 +24,18 @@ class BamProfileController(object):
     Handle the logic of profiling
     """
 
-    def __init__(self, bam, Fdb, sR2M, ISP_loc, **kwargs):
+    def __init__(self, bam, Fdb, read_table, ISP_loc, **kwargs):
         """
-        The requirements are bam, Fdb, and sR2M
+        The requirements are bam, Fdb, and read_table
 
         Arguments:
             bam = location of .bam file
             Fdb = dictionary listing fasta locations to profile
-            sR2M = dictionary of scaffold -> read pair -> number of mm
+            read_table = ReadLevelTable of scaffold -> read pair -> number of mm
             ISP_loc = location of ISP profile to store results
         """
         self.bam_loc = bam
-        self.sR2M = sR2M
+        self.read_table = read_table
         self.Fdb = Fdb
         self.ISP_loc = ISP_loc
         self.kwargs = kwargs
@@ -109,8 +109,7 @@ class BamProfileController(object):
         logging.debug('Creating commands')
 
         cmd_groups, Sprofile_dict, s2splits = prepare_commands(self.Fdb, self.bam_loc,
-                                                               self.scaff2sequence, self.profArgs, self.sR2M,
-                                                               self)
+                                                               self.scaff2sequence, self.profArgs)
         self.cmd_groups = cmd_groups
         self.Sprofile_dict = Sprofile_dict
         self.s2splits = s2splits
@@ -260,7 +259,8 @@ class BamProfileController(object):
                           self.log_list,
                           self.null_model,
                           self.bam_loc,
-                          self.worker_args)))
+                          self.worker_args,
+                          self.read_table)))
             for proc in self.processes:
                 proc.start()
             inStrain.logUtils.log_checkpoint("Profile", "SpawningSplitWorkers", "end")
@@ -272,6 +272,7 @@ class BamProfileController(object):
                                                                     self.null_model,
                                                                     self.bam_loc,
                                                                     self.worker_args,
+                                                                    self.read_table,
                                                                     single_thread=True)
             logging.info("Done profiling splits")
 
@@ -399,7 +400,7 @@ class profile_command():
         pass
 
 
-def prepare_commands(Fdb, bam, scaff2sequence, args, sR2M, Sprofile):
+def prepare_commands(Fdb, bam, scaff2sequence, args):
     """
     Make and iterate profiling commands
     Doing it in this way makes it use way less RAM
@@ -431,7 +432,6 @@ def prepare_commands(Fdb, bam, scaff2sequence, args, sR2M, Sprofile):
 
             cmd = profile_command()
             cmd.scaffold = scaff
-            cmd.R2M = sR2M[scaff]
             cmd.samfile = bam
             cmd.start = start
             cmd.end = end

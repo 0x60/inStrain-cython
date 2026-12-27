@@ -23,6 +23,7 @@ from collections import defaultdict
 
 # Import inStrain stuff
 import inStrain.profile
+import inStrain.profile.read_table
 import inStrain.profile.samtools_ops
 
 import inStrain.plotting
@@ -306,6 +307,12 @@ class ProfileController(object):
             logging.error("No scaffolds passed initial filtering based on numbers of mapped reads")
             raise Exception('No scaffolds detected; see above message and log')
 
+        # Profile workers share the filtered read pairs through memory-mapped files, so the
+        # dictionary itself can go
+        self.read_table = inStrain.profile.read_table.ReadLevelTable.build(
+                            self.Rdic, self.ISP.get('location'))
+        self.Rdic = None
+
     def run_profile(self):
         '''
         Call the actual profile module
@@ -323,9 +330,12 @@ class ProfileController(object):
         self.kwargs['s2p'] = self.scaffold2pairs
 
         # Call the module
-        self.ISP = inStrain.profile.profile_bam(self.bam, self.fasta_db,
-                                                self.Rdic, self.ISP.get('location'),
-                                                **self.kwargs)
+        try:
+            self.ISP = inStrain.profile.profile_bam(self.bam, self.fasta_db,
+                                                    self.read_table, self.ISP.get('location'),
+                                                    **self.kwargs)
+        finally:
+            self.read_table.remove()
 
         # Write output
         inStrain.logUtils.log_checkpoint("Profile", "store_output", "start")
