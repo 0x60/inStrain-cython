@@ -3,6 +3,7 @@ import os
 import gc
 import sys
 import time
+import zlib
 import pysam
 import scipy
 import psutil
@@ -33,6 +34,10 @@ The following are globals used during processing
 '''
 P2C = {'A':0, 'C':1, 'T':2, 'G':3} # base -> position
 C2P = {0:'A', 1:'C', 2:'T', 3:'G'} # position -> base
+# Any fixed value; makes rarefied clonality reproducible between runs
+RAREFY_SEED = 1712
+# get_query_sequences() lower-cases bases of reverse-strand reads
+P2C_STRANDED = {**P2C, **{b.lower(): i for b, i in P2C.items()}}
 
 def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
                         null_model, bam, single_thread=False):
@@ -172,10 +177,13 @@ def profile_split(samfile, scaffold, start, end, split_number,
     else:
         pileup_counts = None
 
+    # Seeded per split, so rarefied values don't depend on how splits are scheduled
+    rng = np.random.default_rng([RAREFY_SEED, zlib.crc32(scaffold.encode()), start])
+
     # Do per-site processing on all these objects
     process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
                       read_to_snvs, snv2mm2counts, Stable, pileup_counts,
-                      mLen, null_model, R2M, start=start, **kwargs)
+                      mLen, null_model, R2M, rng, start=start, **kwargs)
 
     # Shrink these dictionaries into index pandas Series
     covT = shrink_basewise(covT, 'coverage', start=start, len=mLen)
@@ -220,7 +228,7 @@ def profile_split(samfile, scaffold, start, end, split_number,
 
 def process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
                         read_to_snvs, snv2mm2counts, Stable, pileup_counts,
-                        mLen, null_model, R2M, start=0, **kwargs):
+                        mLen, null_model, R2M, rng, start=0, **kwargs):
     '''
     Iterate through the iterator and fill in the information
 
@@ -232,6 +240,7 @@ def process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
         mLen: Lnegth of sequence
         R2M: A dictionary of read -> number of mismatches
         null_model: An initialized null_model
+        rng: numpy Generator used for rarefied clonality
     '''
     # Get kwargs
     min_cov = int(kwargs.get('min_cov', 5))
@@ -254,7 +263,7 @@ def process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
         snp, bases, total_counts = inStrain.profile.snv_utilities.update_snp_table(
                                     Stable, clonT, clonTR, MMcounts, p2c,
                                     RelPosition, scaffold, mLen, seq[RelPosition],
-                                    null_model, min_cov=min_cov, min_covR=min_covR,
+                                    null_model, rng, min_cov=min_cov, min_covR=min_covR,
                                     min_freq=min_freq)
 
         # add the counts for this position to the numpy array alexcc
@@ -272,20 +281,29 @@ def get_base_counts_mm(pileupcolumn, R2M):
     '''
     From a pileupcolumn object, return a dictionary of readMismatches ->
         list with the counts of [A, C, T, G]
+
+    Uses pysam's bulk column accessors: going through pileupcolumn.pileups builds a Python
+    object per read and re-decodes the read's whole sequence at every column it covers
     '''
     table = defaultdict(_4zeros)
     is_set = type(R2M) == type({})
-    for pileupread in pileupcolumn.pileups:
-        if not pileupread.is_del and not pileupread.is_refskip:
-            try:
-                if is_set:
-                    table[R2M[pileupread.alignment.query_name]]\
-                    [P2C[pileupread.alignment.query_sequence[pileupread.query_position]]] += 1
-                elif pileupread.alignment.query_name in R2M:
-                    table[0]\
-                    [P2C[pileupread.alignment.query_sequence[pileupread.query_position]]] += 1
-            except KeyError: # This would be like an N or something not A/C/T/G
-                pass
+    for name, base in zip(pileupcolumn.get_query_names(), pileupcolumn.get_query_sequences()):
+        if base == '': # deletion or reference skip
+            continue
+        if is_set:
+            mm = R2M.get(name)
+            if mm is None:
+                continue
+        elif name in R2M:
+            mm = 0
+        else:
+            continue
+
+        # The mm level is recorded even for an N (or other non-A/C/T/G) base, as it always has been
+        counts = table[mm]
+        i = P2C_STRANDED.get(base)
+        if i is not None:
+            counts[i] += 1
     return table
 
 def update_covT(covT, MMcounts, position, mLen):
@@ -313,6 +331,19 @@ def mm_counts_to_counts(MMcounts, maxMM=100):
 
     else:
         return counts
+
+def cumulative_mm_counts(MMcounts):
+    '''
+    Return [(mm, counts of reads with <= mm mismatches), ...] in increasing mm order
+
+    Equivalent to calling mm_counts_to_counts(MMcounts, mm) for every mm, in one pass
+    '''
+    result = []
+    counts = None
+    for mm in sorted(MMcounts.keys()):
+        counts = MMcounts[mm] if counts is None else np.add(counts, MMcounts[mm])
+        result.append((mm, counts))
+    return result
 
 # def mm_counts_to_counts(MMcounts, maxMM=100):
 #     '''
