@@ -38,7 +38,7 @@ def generate_snp_model(model_file, fdr=1e-6):
     return model
 
 def update_snp_table(Stable, clonT, clonTR, MMcounts, p2c,\
-        pos, scaff, mLen, ref_base, null_model, min_cov=5, min_covR=50, min_freq=.05):
+        pos, scaff, mLen, ref_base, null_model, rng, min_cov=5, min_covR=50, min_freq=.05):
     '''
     Add information to SNP table. Update basesCounted and snpsCounted
 
@@ -84,8 +84,7 @@ def update_snp_table(Stable, clonT, clonTR, MMcounts, p2c,\
     anySNP = False
     bases = set()
     ret_counts = None
-    for mm in sorted(list(MMcounts.keys())):
-        counts = inStrain.profile.profile_utilities.mm_counts_to_counts(MMcounts, mm)
+    for mm, counts in inStrain.profile.profile_utilities.cumulative_mm_counts(MMcounts):
         ret_counts = counts
         snp, morphia = call_snv_site(counts, ref_base, null_model, min_cov=min_cov, min_freq=min_freq) # Call SNP
 
@@ -99,7 +98,7 @@ def update_snp_table(Stable, clonT, clonTR, MMcounts, p2c,\
         if mm not in clonTR:
             clonTR[mm] = np.full(mLen, fill_value=np.nan, dtype="float32")
         if sum(counts) >= min_covR:
-            clonTR[mm][pos] = calculate_rarefied_clonality(counts, rarefied_coverage=min_covR)
+            clonTR[mm][pos] = calculate_rarefied_clonality(counts, rarefied_coverage=min_covR, rng=rng)
 
         if not snp: # means base was not counted
             continue
@@ -230,19 +229,19 @@ def calculate_clonality(counts):
     prob = (float(counts[0]) / s) * (float(counts[0]) / s) + (float(counts[1]) / s) * (float(counts[1]) / s) + (float(counts[2]) / s) * (float(counts[2]) / s) + (float(counts[3]) / s) * (float(counts[3]) / s)
     return prob
 
-def calculate_rarefied_clonality(counts, rarefied_coverage=50):
+def calculate_rarefied_clonality(counts, rarefied_coverage=50, *, rng):
     '''
     Calculates the probability that two reads have the same allele at a position (per site nucleotide diversity)
+    after subsampling to rarefied_coverage reads
+
+    rng: numpy Generator to draw the subsample from; pass a seeded one for reproducible results
     '''
     # Figure out the probability distribution
     s = sum(counts)
     p = [counts[i]/s for i in [0,1,2,3]]
 
-    # Make rarefied counts
-    rcounts_list = np.random.choice([0,1,2,3], rarefied_coverage, p=p)
-    unique, ncounts = np.unique(rcounts_list, return_counts=True)
-    item2counts = dict(zip(unique, ncounts))
-    rcounts = [item2counts[i] if i in item2counts else 0 for i in [0,1,2,3]]
+    # One multinomial draw has the same distribution as counting rarefied_coverage categorical draws
+    rcounts = rng.multinomial(rarefied_coverage, p)
 
     return calculate_clonality(rcounts)
 

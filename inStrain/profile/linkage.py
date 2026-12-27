@@ -85,6 +85,8 @@ def _iterator_ld_sites(mm2combo2counts, min_snp, snv2mm2counts, p1, p2):
 
     # Figure out when you need to update
     updateMMs = set(s1.keys()).intersection(set(s2.keys()))
+    cumulative1 = dict(inStrain.profile.profile_utilities.cumulative_mm_counts(s1))
+    cumulative2 = dict(inStrain.profile.profile_utilities.cumulative_mm_counts(s2))
 
     counts = {0:np.zeros(4), 1:np.zeros(4)}
     combocounts = defaultdict(int)
@@ -98,8 +100,8 @@ def _iterator_ld_sites(mm2combo2counts, min_snp, snv2mm2counts, p1, p2):
         # update counts
         if mm not in updateMMs:
             continue
-        counts[0] = inStrain.profile.profile_utilities.mm_counts_to_counts(s1, mm)
-        counts[1] = inStrain.profile.profile_utilities.mm_counts_to_counts(s2, mm)
+        counts[0] = cumulative1[mm]
+        counts[1] = cumulative2[mm]
 
         if sum(counts[0]) + sum(counts[1]) >= min_snp:
             skip = False
@@ -262,22 +264,16 @@ def update_linked_reads(read_to_snvs, pileupcolumn, MMcounts, position,
     '''
 
     position = str(position)
+    is_dict = type(R2M) == type({})
 
-    # Get reads to snvs
-    for pileupread in pileupcolumn.pileups:
-        read_name = pileupread.alignment.query_name
-        if not pileupread.is_del and not pileupread.is_refskip and read_name in R2M:
-            if type(R2M) == type({}):
-                mm = R2M[read_name]
-            else:
-                mm = 0
+    # Get reads to snvs (bulk accessors; see get_base_counts_mm)
+    for read_name, val in zip(pileupcolumn.get_query_names(), pileupcolumn.get_query_sequences()):
+        if val == '' or read_name not in R2M: # deletion, reference skip, or filtered read
+            continue
+        mm = R2M[read_name] if is_dict else 0
 
-            try:
-                val = pileupread.alignment.query_sequence[pileupread.query_position]
-
-                # if value is not the consensus value
-                if val in bases:
-                    # this read is of a variant position
-                    read_to_snvs[mm][read_name].append(position + ":" + val)
-            except KeyError: # This would be like an N or something not A/C/T/G
-                pass
+        # Reverse-strand bases come back lower-case
+        val = val.upper()
+        if val in bases:
+            # this read is of a variant position
+            read_to_snvs[mm][read_name].append(position + ":" + val)
