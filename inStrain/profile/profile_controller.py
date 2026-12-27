@@ -60,11 +60,14 @@ class BamProfileController(object):
         """
         Generate a set of arguments to be passed to prepare_comands
         """
-        # Make a special copy of the arguments
-        profArgs = copy.deepcopy(self.kwargs)
-        scaff2sequence = profArgs.pop('s2s')
-        self.scaff2sequence = scaff2sequence
+        # Make a special copy of the arguments, leaving out the scaffold sequences (copying
+        # them would keep a second copy of the whole .fasta in memory)
+        profArgs = {k: copy.deepcopy(v) for k, v in self.kwargs.items() if k != 's2s'}
+        self.scaff2sequence = self.kwargs['s2s']
         self.profArgs = profArgs
+
+        # What split workers need: sent once per worker, not with every command group
+        self.worker_args = {k: v for k, v in profArgs.items() if k != 's2p'}
         self.scaffold_num = len(self.Fdb['scaffold'].unique())
 
         # Generate the null model
@@ -256,7 +259,8 @@ class BamProfileController(object):
                           self.Sprofile_dict,
                           self.log_list,
                           self.null_model,
-                          self.bam_loc)))
+                          self.bam_loc,
+                          self.worker_args)))
             for proc in self.processes:
                 proc.start()
             inStrain.logUtils.log_checkpoint("Profile", "SpawningSplitWorkers", "end")
@@ -267,6 +271,7 @@ class BamProfileController(object):
                                                                     self.log_list,
                                                                     self.null_model,
                                                                     self.bam_loc,
+                                                                    self.worker_args,
                                                                     single_thread=True)
             logging.info("Done profiling splits")
 
@@ -428,7 +433,6 @@ def prepare_commands(Fdb, bam, scaff2sequence, args, sR2M, Sprofile):
             cmd.scaffold = scaff
             cmd.R2M = sR2M[scaff]
             cmd.samfile = bam
-            cmd.arguments = args
             cmd.start = start
             cmd.end = end
             cmd.split_number = int(row['split_number'])

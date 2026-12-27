@@ -42,7 +42,7 @@ RAREFY_SEED = 1712
 P2C_STRANDED = {**P2C, **{b.lower(): i for b, i in P2C.items()}}
 
 def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
-                        null_model, bam, single_thread=False):
+                        null_model, bam, worker_args, single_thread=False):
     '''
     A worker to profile splits that can be multi-processed
 
@@ -55,6 +55,7 @@ def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
 
         null_model: Used for SNP profiling (needs to be pre-generated)
         bam: Location of .bam file
+        worker_args: Profile arguments, shared by every split
 
     Keyword Args:
         singe_thread: Run in single_thread mode
@@ -82,7 +83,7 @@ def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
                 return
 
         # Process split
-        Splits = split_profile_wrapper_groups(cmds, null_model, bam_init)
+        Splits = split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args)
         LOG = ''
         for Split in Splits:
             # This is an error
@@ -96,7 +97,7 @@ def split_profile_worker(split_cmd_queue, Sprofile_dict, log_list,
         LOG += group_log + '\n'
         log_list.put(LOG)
 
-def split_profile_wrapper_groups(cmds, null_model, bam_init):
+def split_profile_wrapper_groups(cmds, null_model, bam_init, worker_args):
     '''
     A wrapper to profile a list of splits and handle exceptions
 
@@ -107,7 +108,7 @@ def split_profile_wrapper_groups(cmds, null_model, bam_init):
         try:
             results.append(profile_split(bam_init, cmd.scaffold, cmd.start,
                             cmd.end, cmd.split_number, cmd.sequence, cmd.R2M,
-                            null_model, bam_name=cmd.samfile, **cmd.arguments))
+                            null_model, bam_name=cmd.samfile, **worker_args))
         except Exception as e:
             print(e)
             traceback.print_exc()
