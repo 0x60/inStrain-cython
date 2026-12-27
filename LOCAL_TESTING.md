@@ -6,6 +6,17 @@ PyPI and Bioconda ship as 1.6.3 (upstream commit `f270795`), with the `profile` 
 - The per-position loop of `profile` (base counts, SNV calling, clonality, linkage reads)
   moved from Python into a compiled Cython module, `inStrain/profile/_pileup.pyx`.
 - Read pairing, gene-level metrics and `compare` overlap counting were sped up in Python.
+- `profile` uses less memory:
+  - read pairs are collected and filtered as per-scaffold arrays;
+  - workers share the filtered reads through a memory-mapped table (a temporary
+    `read_levels_*` folder in the `.IS` folder, removed when profiling ends) instead of each
+    command carrying its scaffold's reads;
+  - scaffolds are merged as soon as their splits finish, without a Manager process, and tables
+    come out in the same order at any `-p`;
+  - profile arguments and sequences are sent once per worker, not copied per command.
+
+If a profile worker dies (for example, killed for running out of memory), `profile` now
+exits with an error instead of waiting forever.
 
 Results are 1.6.3's. SNV thresholds, gene SNV counts (SNV = exactly 2 alleles), and the stored
 compare overlaps (sets) all keep 1.6.3's behavior, not later versions'. The one intended
@@ -87,7 +98,7 @@ PYTHONPATH=tests python -m pytest -p no:cacheprovider -q -rfEs tests
 cd .. && git checkout -- test/test_data   # the tests rewrite a few files in test_data; discard them
 ```
 
-Expected in the environment above: `23 failed, 86 passed, 1 skipped`.
+Expected in the environment above: `23 failed, 251 passed, 1 skipped`.
 
 The 23 failures are upstream 1.6.3's own. Upstream 1.6.3 fails exactly these 23 in the same
 environment; it's too old for pandas 2 / numpy 1.24, and the 3 `quick_profile` tests need
@@ -113,6 +124,15 @@ Anything else failing is a regression. Tests specific to this branch, which shou
   original Python loop, kept as an oracle in `tests/reference_profile.py`.
 - `tests/test_hot_loops.py` checks the Python-level changes against verbatim copies of the
   1.6.3 code they replaced.
+- `tests/test_filter_columnar.py` checks the array-based read filtering against verbatim copies
+  of the 1.6.3 filter code, for every pairing filter, with and without priority reads.
+- `tests/test_read_table.py` checks that the shared read table answers every lookup as the
+  read dictionary does, in Python and in the kernel.
+- `tests/test_profile_streaming.py` checks that `-p 1` and `-p 3` give identical tables, row
+  order included.
+
+`test_profile_17` was changed to stop counting the runtime report's "Longest running unit"
+lines, which name whichever unit happened to be slowest and made it fail at random.
 
 Upstream bug to know about: `test_profile_0` / `_4` fail because 1.6.3 can't store
 `--store_everything` pileup counts with numpy ≥ 1.24
