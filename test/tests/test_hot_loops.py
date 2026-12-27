@@ -18,6 +18,7 @@ import inStrain.profile.profile_utilities
 import inStrain.profile.snv_utilities
 import inStrain.GeneProfile
 import inStrain.readComparer
+import tests.reference_profile
 
 from tests.test_utils import BTO
 
@@ -256,7 +257,7 @@ def test_get_base_counts_mm_matches_reference(BTO, as_set):
 
 
 def test_update_linked_reads_matches_reference(BTO):
-    """Linked-read collection at SNV columns is unchanged"""
+    """Linked-read collection at SNV columns is unchanged (the Python oracle the kernel is tested against)"""
     bam = BTO.highcov_bam
     scaffold = _first_scaffolds(bam, 1)[0]
     R2M = _make_R2M(bam, scaffold)
@@ -266,7 +267,7 @@ def test_update_linked_reads_matches_reference(BTO):
             expected = _reference_linked_reads(col, bases, R2M)
             actual = defaultdict(inStrain.profile.profile_utilities._dlist)
             MMcounts = inStrain.profile.profile_utilities.get_base_counts_mm(col, R2M)
-            inStrain.profile.linkage.update_linked_reads(actual, col, MMcounts, col.pos, bases, R2M)
+            tests.reference_profile.update_linked_reads(actual, col, MMcounts, col.pos, bases, R2M)
             assert {k: dict(v) for k, v in actual.items()} == {k: dict(v) for k, v in expected.items()}
 
 

@@ -21,6 +21,7 @@ from concurrent import futures
 from collections import defaultdict
 
 import inStrain.profile.linkage
+import inStrain.profile._pileup
 import inStrain.SNVprofile
 import inStrain.readComparer
 import inStrain.logUtils
@@ -232,6 +233,8 @@ def process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
     '''
     Iterate through the iterator and fill in the information
 
+    The per-column work runs in the compiled inStrain.profile._pileup module
+
     Args:
         scaffold: Name of the scaffold
         seq: Sequence of the scaffold
@@ -242,40 +245,9 @@ def process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
         null_model: An initialized null_model
         rng: numpy Generator used for rarefied clonality
     '''
-    # Get kwargs
-    min_cov = int(kwargs.get('min_cov', 5))
-    min_covR = int(kwargs.get('rarefied_coverage', 5))
-    min_freq = float(kwargs.get('min_freq', .05))
-    min_snp = int(kwargs.get('min_snp', 10))
-    store_everything = kwargs.get('store_everything', False)
-
-    for pileupcolumn in iter:
-        # NOTE! If you have paired reads in a pileup column, only one will come back starting in pysam v0.15 (which is usually the intended functionality) - M.O. 3.19.19
-
-        TruePosition =  pileupcolumn.pos
-        RelPosition = pileupcolumn.pos - start
-
-        # Get basic base counts
-        MMcounts = get_base_counts_mm(pileupcolumn, R2M)
-        update_covT(covT, MMcounts, RelPosition, mLen)
-
-        # Call SNPs
-        snp, bases, total_counts = inStrain.profile.snv_utilities.update_snp_table(
-                                    Stable, clonT, clonTR, MMcounts, p2c,
-                                    RelPosition, scaffold, mLen, seq[RelPosition],
-                                    null_model, rng, min_cov=min_cov, min_covR=min_covR,
-                                    min_freq=min_freq)
-
-        # add the counts for this position to the numpy array alexcc
-        if store_everything:
-            pileup_counts[RelPosition] = total_counts
-
-        # get linked reads
-        if snp:
-            inStrain.profile.linkage.update_linked_reads(read_to_snvs,
-                                    pileupcolumn, MMcounts, RelPosition,
-                                    bases, R2M, scaffold=scaffold)
-            snv2mm2counts[RelPosition] = MMcounts
+    inStrain.profile._pileup.process_bam_sites(scaffold, seq, iter, covT, clonT, clonTR, p2c,
+                                               read_to_snvs, snv2mm2counts, Stable, pileup_counts,
+                                               mLen, null_model, R2M, rng, start=start, **kwargs)
 
 def get_base_counts_mm(pileupcolumn, R2M):
     '''
@@ -305,15 +277,6 @@ def get_base_counts_mm(pileupcolumn, R2M):
         if i is not None:
             counts[i] += 1
     return table
-
-def update_covT(covT, MMcounts, position, mLen):
-    '''
-    Update covT at this position
-    '''
-    for mm, count in MMcounts.items():
-        if mm not in covT:
-            covT[mm] = np.zeros(mLen, dtype=int)
-        covT[mm][position] = sum(count)
 
 def mm_counts_to_counts(MMcounts, maxMM=100):
     '''

@@ -55,7 +55,7 @@ def recall_scaffold(raw, covT, null_model, min_cov, min_freq):
     """
     Re-call the SNVs of one scaffold with new thresholds
 
-    This follows inStrain.profile.snv_utilities.update_snp_table: each position is evaluated at each mm level
+    This follows the SNV calling in inStrain.profile._pileup.process_bam_sites: each position is evaluated at each mm level
     with reads, and a position is "cryptic" if it was an SNV at a lower mm level but not at a higher one.
 
     Args:
