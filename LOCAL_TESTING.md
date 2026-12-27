@@ -1,118 +1,146 @@
-# Testing the Cython profile kernel locally
+# Testing the Cython profile kernel on inStrain 1.6.3
 
-This branch (`refactor/profile-performance`) speeds up `inStrain profile` without changing
-its results:
+This branch (`refactor/profile-performance-1.6.3`) is upstream inStrain **1.6.3**, the same code
+PyPI and Bioconda ship as 1.6.3 (upstream commit `f270795`), with the `profile` speedups applied:
 
 - The per-position loop of `profile` (base counts, SNV calling, clonality, linkage reads)
   moved from Python into a compiled Cython module, `inStrain/profile/_pileup.pyx`.
 - Read pairing, gene-level metrics and `compare` overlap counting were sped up in Python.
 
-All deterministic outputs match upstream inStrain 1.12.2. The one intended difference is that
-rarefied nucleotide diversity (`nucl_diversity_rarefied*`, `clonTR`) now comes from a fixed
-seed, so it is the same on every run. It still differs from upstream's draws by normal
-sampling noise.
+Results are 1.6.3's. SNV thresholds, gene SNV counts (SNV = exactly 2 alleles), and the stored
+compare overlaps (sets) all keep 1.6.3's behavior, not later versions'. The one intended
+difference is that rarefied nucleotide diversity (`nucl_diversity_rarefied*`, `clonTR`) now
+comes from a fixed seed. It is the same on every run, and differs from upstream's draws only
+by sampling noise.
 
-Because the module is compiled, installing now needs a C compiler and a build step.
+Because the module is compiled, installing needs a C compiler and a build step.
 
-## 1. Prerequisites
+## 1. Environment
 
-- **C compiler.** macOS: `xcode-select --install`. Debian/Ubuntu: `sudo apt install build-essential`.
-  On a cluster without one, add `compilers` to the conda install below.
-- **Python 3.9+** with `setuptools`, `cython>=3`, `numpy` and `pysam` installed *before* inStrain.
-  Checked on macOS arm64 (virtualenv: Python 3.12, Cython 3.3, numpy 2.5, pysam 0.24) and on Linux
-  aarch64 (Option A below: Python 3.11, numpy 2.4, pysam 0.24 from bioconda).
-- **External programs** (for the test suite and for gene/genome profiling): `samtools`, `prodigal`.
-  `coverm` is only needed by the 4 `quick_profile` tests.
+1.6.3 needs an old stack: Python 3.8, **biopython 1.74** (1.6.3 imports
+`Bio.codonalign.codonalphabet`, removed in 1.78), numba, and pandas ≤ 2.0. Use the versions
+Bioconda resolves for `instrain=1.6.3` today, so this branch and upstream 1.6.3 run on the
+same stack:
 
-## 2. Install
+| Package | Version |
+|---|---|
+| python | 3.8.20 |
+| numpy | 1.24.4 |
+| pandas | 2.0.3 |
+| pysam | 0.22.1 |
+| biopython | 1.74 |
+| numba | 0.58.1 |
+| cython | 3.0.11 (build only) |
 
-### Option A: conda / mamba (recommended on Linux and HPC)
+Checked on Linux x86_64 (build) and Linux aarch64 (build + tests). macOS is untested.
+
+### Linux x86_64
 
 ```bash
-git clone -b refactor/profile-performance https://github.com/0x60/inStrain-cython.git
+git clone -b refactor/profile-performance-1.6.3 https://github.com/0x60/inStrain-cython.git
 cd inStrain-cython
 
-# samtools, prodigal, sambamba, coverm and python 3.11, as in upstream CI
-mamba env create -n instrain-cython -f test/environment.yml
-mamba activate instrain-cython
-mamba install -c conda-forge -c bioconda cython numpy pysam setuptools   # add `compilers` if needed
+mamba create -n instrain-cython-163 -c conda-forge -c bioconda \
+  python=3.8.20 numpy=1.24.4 pandas=2.0.3 pysam=0.22.1 biopython=1.74 numba=0.58.1 \
+  scipy=1.10.1 h5py=3.11.0 networkx=3.1 lmfit=1.3.2 matplotlib-base=3.7.3 seaborn=0.13.2 \
+  drep=4.0.7 samtools prodigal pytest psutil tqdm scikit-learn \
+  cython=3.0.11 setuptools compilers
+mamba activate instrain-cython-163
 
 pip install --no-build-isolation -e .
 ```
 
-### Option B: virtualenv
+### Linux aarch64 (and anywhere conda has no biopython 1.74)
+
+Bioconda/conda-forge have no aarch64 build of biopython 1.74. Leave it out of the
+`mamba create` line above, then compile it with pip before installing inStrain:
 
 ```bash
-git clone -b refactor/profile-performance https://github.com/0x60/inStrain-cython.git
-cd inStrain-cython
-
-python3 -m venv .venv && . .venv/bin/activate
-pip install --upgrade pip
-pip install setuptools cython numpy pysam
-
+pip install --no-binary biopython biopython==1.74
 pip install --no-build-isolation -e .
-# samtools and prodigal from your package manager, e.g. `brew install samtools prodigal`
 ```
 
-`--no-build-isolation` is required. It builds the kernel against the numpy and pysam in *this*
-environment. Without it, pip tries to build in an empty sandbox and fails with
-`ModuleNotFoundError: No module named 'numpy'`.
+### Notes
 
-Use the editable install (`-e`) for testing. It compiles `_pileup.*.so` into the source tree,
-which is also what the test suite imports.
+- `--no-build-isolation` is required. It builds the kernel against the numpy and pysam in *this*
+  environment. Without it, pip tries to build in an empty sandbox and fails with
+  `ModuleNotFoundError: No module named 'numpy'`.
+- Use the editable install (`-e`). It compiles `_pileup.*.so` into the source tree, which is also
+  what the test suite imports.
 
 ### Check the install
 
 ```bash
-python -c "import inStrain.profile._pileup as k; print(k.__file__)"
-inStrain -h | head -3
+python -c "import inStrain.profile._pileup as k, pysam; print(k.__file__, pysam.__version__)"
+inStrain -h | head -3     # ...::: inStrain v1.6.3 :::...
 ```
 
-## 3. Run the test suite
+## 2. Run the test suite
+
+1.6.3's tests mix `import tests.test_utils` and `from test_utils import ...`, and find
+`bin/inStrain` relative to the working directory. Run them from `test/`, with `test/tests` on
+the path:
 
 ```bash
-pip install pytest pytest-timeout
-pytest -p no:cacheprovider --timeout 900 -rfEs test/tests
-git checkout -- test/test_data   # the tests rewrite a few files in test_data; discard them
+cd test
+PYTHONPATH=tests python -m pytest -p no:cacheprovider -q -rfEs tests
+cd .. && git checkout -- test/test_data   # the tests rewrite a few files in test_data; discard them
 ```
 
-Expected, with the Option A environment: `136 passed, 3 skipped`. The skips are marked
-"only run as-needed" or "not functional" upstream.
+Expected in the environment above: `23 failed, 86 passed, 1 skipped`.
 
-Without `coverm` (e.g. Option B), the 4 `test_quick_profile_*` tests fail with `FileNotFoundError`.
-Without `sambamba`, one more test is skipped. Both come from the environment, not this branch.
+The 23 failures are upstream 1.6.3's own. Upstream 1.6.3 fails exactly these 23 in the same
+environment; it's too old for pandas 2 / numpy 1.24, and the 3 `quick_profile` tests need
+`coverm`:
 
-Tests specific to this branch:
+```
+test_auxiliary_scripts.py::test_rarefaction_curve_0
+test_compare.py::test_compare_19                test_compare.py::test_compare_21
+test_genes.py::test_genes_1
+test_plotting.py::test_plotting_1 .. _4         test_plotting.py::test_plot_10_squareform
+test_polymorpher.py::test_polymorpher_integrated_0 .. _3
+test_polymorpher.py::test_polymorpher_log
+test_polymorpher.py::test_polymorpher_unit_0    test_polymorpher.py::test_polymorpher_unit_2
+test_polymorpher.py::test_polymorpher_unit_3
+test_profile.py::test_profile_0                 test_profile.py::test_profile_4
+test_profile.py::test_profile_11
+test_quick_profile.py::test_quick_profile_0 .. _2
+```
 
-- `test/tests/test_pileup_kernel.py` checks that the compiled kernel gives the same tables as
-  the original Python loop, kept as an oracle in `test/tests/reference_profile.py`.
-- `test/tests/test_hot_loops.py` checks the Python-level changes against copies of the code
-  they replaced.
+Anything else failing is a regression. Tests specific to this branch, which should all pass:
 
-## 4. Compare against upstream on your own data
+- `tests/test_pileup_kernel.py` checks that the compiled kernel gives the same tables as the
+  original Python loop, kept as an oracle in `tests/reference_profile.py`.
+- `tests/test_hot_loops.py` checks the Python-level changes against verbatim copies of the
+  1.6.3 code they replaced.
 
-Install upstream inStrain in a **separate** environment, since both provide the `inStrain`
-command:
+Upstream bug to know about: `test_profile_0` / `_4` fail because 1.6.3 can't store
+`--store_everything` pileup counts with numpy ≥ 1.24
+(`ValueError: setting an array element with a sequence`). Upstream fixed this after 1.6.3.
+
+## 3. Compare against upstream 1.6.3 on your own data
+
+Install upstream 1.6.3 in a **separate** environment, since both provide the `inStrain` command:
 
 ```bash
-mamba create -n instrain-upstream -c conda-forge -c bioconda instrain=1.12.2
-# or: python3 -m venv ~/instrain-upstream && ~/instrain-upstream/bin/pip install inStrain==1.12.2
+mamba create -n instrain-163 -c conda-forge -c bioconda instrain=1.6.3      # Linux x86_64
+# elsewhere: the same environment as section 1 without cython, then
+#   pip install --no-binary biopython biopython==1.74 && pip install --no-deps inStrain==1.6.3
 ```
 
 Run the same command in both environments, with the same `-p`, and time each run:
 
 ```bash
-# in instrain-upstream
+# in instrain-163
 /usr/bin/time -v inStrain profile sample.bam contigs.fa -o upstream/sample.IS -p 8 -g genes.fna -s genomes.stb
-# in instrain-cython
+# in instrain-cython-163
 /usr/bin/time -v inStrain profile sample.bam contigs.fa -o cython/sample.IS   -p 8 -g genes.fna -s genomes.stb
 ```
 
 On macOS, use `/usr/bin/time -l` instead of `-v`. Wall time and maximum resident set size are
-the numbers to compare. `inStrain ... --run_statistics` also writes a per-stage timing report.
+the numbers to compare. `--run_statistics` also writes a per-stage timing report.
 
-Then diff the two outputs. This works from either environment, since it only needs
-pandas, numpy and h5py:
+Then diff the two outputs. Run it in either environment; it only needs pandas, numpy and h5py:
 
 ```bash
 python auxiliary_scripts/compare_profile_outputs.py upstream/sample.IS cython/sample.IS
@@ -127,7 +155,7 @@ python auxiliary_scripts/compare_profile_outputs.py upstream/sample.IS cython/sa
   match exactly; linkage `r2_normalized` / `d_prime_normalized` are still unseeded, as in
   upstream, so they will differ.
 
-## 5. Rebuilding
+## 4. Rebuilding
 
 Re-run `pip install --no-build-isolation -e .` after any of these:
 
@@ -142,8 +170,10 @@ untracked. That's expected; don't commit them.
 
 | Symptom | Fix |
 |---|---|
+| `biopython <=1.74 ... does not exist` from mamba | No conda build for your platform: compile it with pip (section 1, aarch64) |
+| `ModuleNotFoundError: No module named 'Bio.codonalign.codonalphabet'` | biopython is too new; 1.6.3 needs 1.74 |
 | `ModuleNotFoundError: No module named 'numpy'` during `pip install` | Add `--no-build-isolation`, and install numpy, pysam, cython and setuptools first |
 | `ModuleNotFoundError: No module named 'inStrain.profile._pileup'` | The kernel isn't built: re-run the install, from the repo root |
-| `ImportError` / undefined symbol from `_pileup` after an upgrade | pysam or numpy changed since the build: rebuild (section 5) |
-| `error: command 'gcc' failed` / `cc: not found` | Install a C compiler (section 1) |
-| `library not found for -lnpyrandom` | Your numpy lacks its static C libraries (rare; some distro packages). Use numpy from pip or conda-forge |
+| `ModuleNotFoundError: No module named 'test_utils'` | Run the tests as in section 2 (from `test/`, with `PYTHONPATH=tests`) |
+| `ImportError` / undefined symbol from `_pileup` after an upgrade | pysam or numpy changed since the build: rebuild (section 4) |
+| `error: command 'gcc' failed` / `cc: not found` | Install a C compiler, or add `compilers` to the conda env |
